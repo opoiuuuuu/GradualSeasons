@@ -188,7 +188,31 @@ namespace GradualSeasons
         /// <param name="config">The mod settings.</param>
         public static TransitionInfo Get(WorldDate date, ModConfig config)
         {
-            return Get(date.Season, date.DayOfMonth, config.RampDays, config.LingerDays);
+            return Get(date.Season, date.DayOfMonth, RampDaysFor(date.Season, config), LingerDaysFor(date.Season, config));
+        }
+
+        /// <summary>Get how many days the next season creeps in at the end of a season (see <see cref="ModConfig.GetRampDays"/>).</summary>
+        /// <param name="season">The season ending.</param>
+        /// <param name="config">The mod settings.</param>
+        public static int RampDaysFor(Season season, ModConfig config)
+        {
+            return config.GetRampDays(KindStartingFrom(season));
+        }
+
+        /// <summary>Get how many days the previous season lingers at the start of a season (see <see cref="ModConfig.GetLingerDays"/>).</summary>
+        /// <param name="season">The season starting.</param>
+        /// <param name="config">The mod settings.</param>
+        public static int LingerDaysFor(Season season, ModConfig config)
+        {
+            return config.GetLingerDays(KindStartingFrom(Previous(season)));
+        }
+
+        /// <summary>Get how much of the next season's look a date should have, from 0 to 1 (see <see cref="GetBlendShare(in TransitionInfo, int, int)"/>), with the days set for that season change.</summary>
+        /// <param name="info">The date's transition state.</param>
+        /// <param name="config">The mod settings.</param>
+        public static float GetBlendShare(in TransitionInfo info, ModConfig config)
+        {
+            return GetBlendShare(info, config.GetRampDays(info.Kind), config.GetLingerDays(info.Kind));
         }
 
         /// <summary>Get the transition state for a date in a calendar where each season lasts several 28-day months (like Seasons of Stardew).</summary>
@@ -376,7 +400,17 @@ namespace GradualSeasons
         /// <param name="config">The mod settings.</param>
         public static TransitionInfo GetToday(ModConfig config)
         {
-            return TransitionSchedule.Get(Game1.season, Game1.dayOfMonth, GetMonth(), MonthsPerSeason, config.RampDays, config.LingerDays);
+            return OnlyIfEnabled(TransitionSchedule.Get(Game1.season, Game1.dayOfMonth, GetMonth(), MonthsPerSeason, TransitionSchedule.RampDaysFor(Game1.season, config), TransitionSchedule.LingerDaysFor(Game1.season, config)), config);
+        }
+
+        /// <summary>Get a date's transition state, or none if that season change is turned off in the settings.</summary>
+        /// <param name="info">The transition state for the date.</param>
+        /// <param name="config">The mod settings.</param>
+        public static TransitionInfo OnlyIfEnabled(in TransitionInfo info, ModConfig config)
+        {
+            return info.Kind == TransitionKind.None || config.IsEnabled(info.Kind)
+                ? info
+                : TransitionInfo.NoneFor(info.Season, info.Day);
         }
 
         /// <summary>Get tomorrow's date and transition state.</summary>
@@ -391,12 +425,12 @@ namespace GradualSeasons
             if (Game1.dayOfMonth >= WorldDate.DaysPerMonth && month < MonthsPerSeason)
             {
                 tomorrow = new WorldDate(Game1.year, Game1.season, 1);
-                return TransitionSchedule.Get(Game1.season, 1, month + 1, MonthsPerSeason, config.RampDays, config.LingerDays);
+                return OnlyIfEnabled(TransitionSchedule.Get(Game1.season, 1, month + 1, MonthsPerSeason, TransitionSchedule.RampDaysFor(Game1.season, config), TransitionSchedule.LingerDaysFor(Game1.season, config)), config);
             }
 
             tomorrow.TotalDays++;
             int tomorrowMonth = Game1.dayOfMonth >= WorldDate.DaysPerMonth ? 1 : month;
-            return TransitionSchedule.Get(tomorrow.Season, tomorrow.DayOfMonth, tomorrowMonth, MonthsPerSeason, config.RampDays, config.LingerDays);
+            return OnlyIfEnabled(TransitionSchedule.Get(tomorrow.Season, tomorrow.DayOfMonth, tomorrowMonth, MonthsPerSeason, TransitionSchedule.RampDaysFor(tomorrow.Season, config), TransitionSchedule.LingerDaysFor(tomorrow.Season, config)), config);
         }
 
         /// <summary>Describe the month for status output, or an empty string in the base game.</summary>

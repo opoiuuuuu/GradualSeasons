@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
 using Microsoft.Xna.Framework.Graphics;
@@ -23,6 +24,9 @@ namespace GradualSeasons
         /// <summary>The mod settings.</summary>
         private ModConfig Config = new();
 
+        /// <summary>The places the mod leaves alone (see <see cref="ModConfig.SkipLocations"/>).</summary>
+        private HashSet<string> SkippedLocations = new(StringComparer.OrdinalIgnoreCase);
+
         /// <summary>Changes tomorrow's forecast during transitions (main player only).</summary>
         private WeatherNudger Nudger = null!;
 
@@ -30,7 +34,13 @@ namespace GradualSeasons
         private readonly ParticleLayer Particles = new();
 
         /// <summary>Draws the transition ground cover.</summary>
-        private readonly GroundLayer Ground = new();
+        private GroundLayer Ground = null!;
+
+        /// <summary>Leaves footprints in the snow.</summary>
+        private readonly FootprintLayer Footprints = new();
+
+        /// <summary>Whether a footprint error was already logged today.</summary>
+        private bool LoggedFootprintError;
 
         /// <summary>Gradually changes trees and buildings to the next season's look.</summary>
         private TextureBlender Blender = null!;
@@ -83,14 +93,17 @@ namespace GradualSeasons
         public override void Entry(IModHelper helper)
         {
             this.Config = this.LoadConfig();
+            this.SkippedLocations = this.Config.GetSkippedLocations();
             this.Nudger = new WeatherNudger(this.Monitor);
             this.Blender = new TextureBlender(helper, this.Monitor);
             this.Tiles = new SeasonTileLayer(this.Monitor);
+            this.Ground = new GroundLayer(this.Monitor);
 
             helper.Events.GameLoop.GameLaunched += this.OnGameLaunched;
             helper.Events.GameLoop.SaveLoaded += this.OnSaveLoaded;
             helper.Events.GameLoop.DayStarted += this.OnDayStarted;
             helper.Events.GameLoop.OneSecondUpdateTicked += this.OnOneSecondUpdateTicked;
+            helper.Events.GameLoop.UpdateTicked += this.OnUpdateTicked;
             helper.Events.GameLoop.ReturnedToTitle += this.OnReturnedToTitle;
             helper.Events.Display.RenderedWorld += this.OnRenderedWorld;
             helper.Events.Display.RenderedStep += this.OnRenderedStep;
@@ -173,6 +186,8 @@ namespace GradualSeasons
             {
                 this.LoggedDrawError = false;
                 this.LoggedGroundError = false;
+                this.LoggedFootprintError = false;
+                this.Footprints.ResetAll(); // (the night's snow and thaw cover yesterday's prints)
                 this.Tiles.ResetErrorLog();
                 this.RefreshDates(force: true);
                 this.Nudger.OnDayStarted(this.Config);
@@ -203,11 +218,38 @@ namespace GradualSeasons
             }
         }
 
+        /// <inheritdoc cref="IGameLoopEvents.UpdateTicked"/>
+        private void OnUpdateTicked(object? sender, UpdateTickedEventArgs e)
+        {
+            if (!this.Config.EnableFootprints || !Context.IsWorldReady)
+                return;
+
+            try
+            {
+                // characters leave footprints where the ground looks snowy (with the map's seasonal change on top)
+                GameLocation? location = Game1.currentLocation;
+                if (location is null || this.GetDrawBlocker(location, inMapScreenshots: true, weatherEffect: true) != null)
+                    return;
+
+                SeasonTileTarget target = this.GetTileTarget(location, this.Config.EnableMapChanges || this.PreviewActive);
+                this.Footprints.Update(location, (x, y) => this.Tiles.IsSnowyGround(location, target, x, y));
+            }
+            catch (Exception ex)
+            {
+                if (!this.LoggedFootprintError)
+                {
+                    this.LoggedFootprintError = true;
+                    this.Monitor.Log($"Error while leaving footprints in the snow (repeats are hidden until tomorrow). Technical details:\n{ex}", LogLevel.Error);
+                }
+            }
+        }
+
         /// <inheritdoc cref="IGameLoopEvents.ReturnedToTitle"/>
         private void OnReturnedToTitle(object? sender, ReturnedToTitleEventArgs e)
         {
             try
             {
+                this.Footprints.ResetAll();
                 this.PreviewActive = false;
                 this.LastDateKey = -1;
                 this.Today = default;
@@ -228,10 +270,19 @@ namespace GradualSeasons
         /// <inheritdoc cref="IDisplayEvents.RenderedWorld"/>
         private void OnRenderedWorld(object? sender, RenderedWorldEventArgs e)
         {
+            this.Tiles.EndWorldDraw();
+        }
+
+        /// <summary>Draw the falling particles. Call this when the game draws its own weather (<c>RenderSteps.World_Weather</c>).</summary>
+        /// <param name="spriteBatch">The game's sprite batch, open for the weather.</param>
+        /// <remarks>
+        /// That's before the game darkens the world for the time of day and the weather, so the particles get as dark as the game's
+        /// own rain and snow at dusk, at night and in a storm, and lamps light them up.
+        /// </remarks>
+        private void DrawParticles(SpriteBatch spriteBatch)
+        {
             try
             {
-                this.Tiles.EndWorldDraw();
-
                 Texture2D? texture = this.ParticleTexture;
                 GameLocation? location = Game1.currentLocation;
                 if (texture is null || location is null || this.GetDrawBlocker(location, weatherEffect: true) != null)
@@ -241,10 +292,11 @@ namespace GradualSeasons
                 }
 
                 bool enabled = this.Config.EnableParticles || this.PreviewActive;
+                float treeShare = this.Ground.GetTreeShareOnScreen(location);
                 if (this.PreviewActive)
-                    this.Particles.Draw(e.SpriteBatch, texture, this.PreviewInfo, this.Config, location, enabled);
+                    this.Particles.Draw(spriteBatch, texture, this.PreviewInfo, this.Config, location, enabled, treeShare);
                 else
-                    this.Particles.Draw(e.SpriteBatch, texture, this.Today, this.Config, location, enabled);
+                    this.Particles.Draw(spriteBatch, texture, this.Today, this.Config, location, enabled, treeShare);
             }
             catch (Exception ex)
             {
@@ -262,6 +314,11 @@ namespace GradualSeasons
             // the map's seasonal change is drawn right after each map layer, so it only needs to know which part of the world is being drawn
             switch (e.Step)
             {
+                // falling particles go with the game's own weather, so the game's lighting darkens them like its own rain and snow
+                case RenderSteps.World_Weather:
+                    this.DrawParticles(e.SpriteBatch);
+                    return;
+
                 case RenderSteps.World_Background:
                     this.Tiles.SetStep(WorldDrawStep.Buildings);
                     break;
@@ -300,6 +357,22 @@ namespace GradualSeasons
                 {
                     this.LoggedGroundError = true;
                     this.Monitor.Log($"Error while drawing ground cover (repeats are hidden until tomorrow). Technical details:\n{ex}", LogLevel.Error);
+                }
+            }
+
+            // footprints in the snow, on the ground (and any fallen leaves), under everything standing on it
+            try
+            {
+                GameLocation? location = Game1.currentLocation;
+                if (this.Config.EnableFootprints && this.GroundTexture != null && location != null && this.GetDrawBlocker(location, inMapScreenshots: true, weatherEffect: true) is null)
+                    this.Footprints.Draw(e.SpriteBatch, this.GroundTexture, location);
+            }
+            catch (Exception ex)
+            {
+                if (!this.LoggedFootprintError)
+                {
+                    this.LoggedFootprintError = true;
+                    this.Monitor.Log($"Error while drawing footprints in the snow (repeats are hidden until tomorrow). Technical details:\n{ex}", LogLevel.Error);
                 }
             }
         }
@@ -363,6 +436,7 @@ namespace GradualSeasons
             try
             {
                 this.Tiles.OnAssetsInvalidated(e.NamesWithoutLocale);
+                this.Ground.OnAssetsInvalidated(e.NamesWithoutLocale);
             }
             catch (Exception ex)
             {
@@ -405,14 +479,20 @@ namespace GradualSeasons
                 report.AppendLine($"  Forecast:   tomorrow in the valley is {forecastText}");
                 report.AppendLine($"  Mod change: {this.DescribeDecision(today)}");
                 report.AppendLine($"  Weather:    today in the valley is '{todayWeather}'");
+                report.AppendLine($"  This place: {Game1.currentLocation?.NameOrUniqueName ?? "none"} (the name to use in SkipLocations to leave it alone)");
                 report.AppendLine($"  Particles:  {this.DescribeParticlesHere()}");
                 report.AppendLine($"  Map:        {this.DescribeMapHere()}");
                 report.AppendLine($"  Ground:     {this.DescribeGroundHere()}");
+                report.AppendLine($"  Footprints: {(this.Config.EnableFootprints ? (Game1.currentLocation is GameLocation here ? $"on, {this.Footprints.CountPrints(here)} in the snow here" : "on") : "turned off in the config (EnableFootprints)")}");
                 report.AppendLine($"  Trees:      {(this.Config.EnableTreeAndBuildingChanges || this.Config.EnableRoofSnow ? this.Blender.Status : "turned off in the config")} (trees and roofs follow the real date, not gs_preview)");
                 report.AppendLine($"  Preview:    {(this.PreviewActive ? $"on, showing {this.PreviewSeason} {this.PreviewDay} ({this.PreviewInfo.Describe()})" : "off")}");
                 report.Append(
-                    $"  Config:     weather changes {OnOff(this.Config.EnableWeatherChanges)}, particles {OnOff(this.Config.EnableParticles)}, map changes {OnOff(this.Config.EnableMapChanges)}, trees and buildings {OnOff(this.Config.EnableTreeAndBuildingChanges)}, roof snow {OnOff(this.Config.EnableRoofSnow)}, "
-                    + $"ramp {this.Config.RampDays} days, linger {this.Config.LingerDays} days, strength {Fmt.Num(this.Config.Strength)}, "
+                    $"  Config:     season changes spring-summer {OnOff(this.Config.EnableSpringToSummer)}, summer-fall {OnOff(this.Config.EnableSummerToFall)}, fall-winter {OnOff(this.Config.EnableFallToWinter)}, winter-spring {OnOff(this.Config.EnableWinterToSpring)}, "
+                    + $"weather changes {OnOff(this.Config.EnableWeatherChanges)} (late-fall snow {OnOff(this.Config.WeatherSnowInLateFall)}, thaw and cold snaps {OnOff(this.Config.WeatherThawAndColdSnaps)}, storms {OnOff(this.Config.WeatherStorms)}), particles {OnOff(this.Config.EnableParticles)} (snow {OnOff(this.Config.EnableFallingSnow)}, leaves {OnOff(this.Config.EnableFallingLeaves)}, petals {OnOff(this.Config.EnableFallingPetals)}), "
+                    + $"map changes {OnOff(this.Config.EnableMapChanges)} (water {OnOff(this.Config.EnableWaterChanges)}, trees and small things bit by bit {OnOff(this.Config.ChangeObjectsBitByBit)}, fallen leaves {OnOff(this.Config.EnableFallenLeaves)}, summer flowers {OnOff(this.Config.EnableSummerFlowers)}, the farm {OnOff(this.Config.EnableFarmChanges)}, skipped places '{this.Config.SkipLocations}'), "
+                    + $"less snowy winter {OnOff(this.Config.LessSnowyWinter)} (snow cover {Fmt.Percent(this.Config.WinterSnowCover)}, bare ground {this.Config.BareGround}, light snow on it {OnOff(this.Config.SnowDusting)}), footprints {OnOff(this.Config.EnableFootprints)}, "
+                    + $"trees and buildings {OnOff(this.Config.EnableTreeAndBuildingChanges)}, roof snow {OnOff(this.Config.EnableRoofSnow)}, "
+                    + $"ramp {this.Config.RampDays} days, linger {this.Config.LingerDays} days (by change: {DescribeDays(this.Config.RampDaysByChange)} / {DescribeDays(this.Config.LingerDaysByChange)}), strength {Fmt.Num(this.Config.Strength)}, hide key '{this.Config.HideChangesKey}', "
                     + $"max {this.Config.MaxParticles} particles, during festivals {OnOff(this.Config.ShowDuringFestivals)}, debug logging {OnOff(this.Config.DebugLogging)}"
                 );
 
@@ -457,7 +537,7 @@ namespace GradualSeasons
 
                 this.PreviewSeason = season;
                 this.PreviewDay = day;
-                this.PreviewInfo = TransitionSchedule.Get(season, day, this.Config.RampDays, this.Config.LingerDays);
+                this.PreviewInfo = SeasonCalendar.OnlyIfEnabled(TransitionSchedule.Get(season, day, TransitionSchedule.RampDaysFor(season, this.Config), TransitionSchedule.LingerDaysFor(season, this.Config)), this.Config);
                 this.PreviewActive = true;
 
                 StringBuilder message = new();
@@ -517,6 +597,36 @@ namespace GradualSeasons
 
             api.AddParagraph(mod, () => "Seasons blend into each other: in the last days of a season the next season's weather creeps in, and the old season lingers for the first days of the new one.");
 
+            api.AddSectionTitle(mod, () => "Season changes");
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.EnableSpringToSummer,
+                setValue: value => this.Config.EnableSpringToSummer = value,
+                name: () => "Spring into summer",
+                tooltip: () => "Blend spring into summer (summer wildflowers in late spring, the last cherry petals in early summer). Off: spring switches to summer on day 1 like the base game."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.EnableSummerToFall,
+                setValue: value => this.Config.EnableSummerToFall = value,
+                name: () => "Summer into fall",
+                tooltip: () => "Blend summer into fall (fall colours and falling leaves in late summer). Off: summer switches to fall on day 1 like the base game."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.EnableFallToWinter,
+                setValue: value => this.Config.EnableFallToWinter = value,
+                name: () => "Fall into winter",
+                tooltip: () => "Blend fall into winter (snow settling in late fall, the last leaves in early winter). Off: fall switches to winter on day 1 like the base game."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.EnableWinterToSpring,
+                setValue: value => this.Config.EnableWinterToSpring = value,
+                name: () => "Winter into spring",
+                tooltip: () => "Blend winter into spring (the thaw in late winter, the last snow in early spring). Off: winter switches to spring on day 1 like the base game."
+            );
+
             api.AddSectionTitle(mod, () => "Weather");
             api.AddBoolOption(
                 mod,
@@ -524,6 +634,27 @@ namespace GradualSeasons
                 setValue: value => this.Config.EnableWeatherChanges = value,
                 name: () => "Change the weather",
                 tooltip: () => "Let transitions change tomorrow's forecast (for example rain turning to snow in late fall). In multiplayer only the host's setting matters."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.WeatherSnowInLateFall,
+                setValue: value => this.Config.WeatherSnowInLateFall = value,
+                name: () => "Snow in late fall",
+                tooltip: () => "Rain and storms may turn to snow in late fall, with the odd early snow day. Snow doesn't water crops, so turn this off if you'd rather water your fall crops with the rain. Needs 'Change the weather'."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.WeatherThawAndColdSnaps,
+                setValue: value => this.Config.WeatherThawAndColdSnaps = value,
+                name: () => "Thaw and cold snaps",
+                tooltip: () => "Snow may turn to rain as the thaw starts in late winter, and rain back to snow in an early-spring cold snap. Needs 'Change the weather'."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.WeatherStorms,
+                setValue: value => this.Config.WeatherStorms = value,
+                name: () => "Storms",
+                tooltip: () => "Rain may turn into a thunderstorm in late spring and early fall, and storms calm in late summer. Needs 'Change the weather'."
             );
 
             api.AddSectionTitle(mod, () => "Particles");
@@ -533,6 +664,27 @@ namespace GradualSeasons
                 setValue: value => this.Config.EnableParticles = value,
                 name: () => "Show particles",
                 tooltip: () => "Draw the cosmetic snow flurries, sleet, leaves and petals."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.EnableFallingSnow,
+                setValue: value => this.Config.EnableFallingSnow = value,
+                name: () => "Falling snow",
+                tooltip: () => "Snow flurries and sleet in late fall, late winter and early spring. Needs 'Show particles'."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.EnableFallingLeaves,
+                setValue: value => this.Config.EnableFallingLeaves = value,
+                name: () => "Falling leaves",
+                tooltip: () => "Autumn leaves drifting down from the trees in late summer and early winter. Needs 'Show particles'."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.EnableFallingPetals,
+                setValue: value => this.Config.EnableFallingPetals = value,
+                name: () => "Falling petals",
+                tooltip: () => "The last cherry petals drifting down in early summer. Needs 'Show particles'."
             );
             api.AddNumberOption(
                 mod,
@@ -560,6 +712,96 @@ namespace GradualSeasons
                 name: () => "Change the map",
                 tooltip: () => "The map gradually turns into the next season before it arrives: the game's own next-season ground, cliffs, pond banks, town roofs and big map trees appear in natural patches (snow settling in late fall, the thaw in late winter), ponds and rivers slowly change colour, and fallen leaves, petals and flowers appear. The old season fades out the same way early in the new one. Cosmetic only."
             );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.EnableWaterChanges,
+                setValue: value => this.Config.EnableWaterChanges = value,
+                name: () => "Change water colour",
+                tooltip: () => "Ponds, rivers and the sea slowly take on the next season's colour. Off: the water keeps this season's colour until the season changes (their banks still change with the ground). Needs 'Change the map'."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.ChangeObjectsBitByBit,
+                setValue: value => this.Config.ChangeObjectsBitByBit = value,
+                name: () => "Trees and small things bit by bit",
+                tooltip: () => "Trees and small things drawn on the map, like bushes, market stalls, signs and rocks, change bit by bit all over in small leaf-sized clumps, like the game's own trees, instead of a patch edge cutting straight through them. The ground around them still changes in patches. Needs 'Change the map'."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.EnableFallenLeaves,
+                setValue: value => this.Config.EnableFallenLeaves = value,
+                name: () => "Fallen leaves and petals",
+                tooltip: () => "Fallen leaves gather under the trees in late summer and early winter, and cherry petals in early summer. Needs 'Change the map'."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.EnableSummerFlowers,
+                setValue: value => this.Config.EnableSummerFlowers = value,
+                name: () => "Summer flowers",
+                tooltip: () => "Summer wildflowers and deep green grass sprout in late spring. Needs 'Change the map'."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.EnableFarmChanges,
+                setValue: value => this.Config.EnableFarmChanges = value,
+                name: () => "Change the farm",
+                tooltip: () => "The farm changes too: its map, the fallen leaves and flowers, and the particles. Off: the farm keeps the game's normal look until the season changes (trees and roof snow have their own settings)."
+            );
+            api.AddTextOption(
+                mod,
+                getValue: () => this.Config.SkipLocations,
+                setValue: value => this.Config.SkipLocations = value,
+                name: () => "Skip these places",
+                tooltip: () => "Places to leave alone (no map changes, ground details or particles), as names separated by commas, like 'Mountain, Custom_ESNorth'. Type gs_status in the SMAPI console to see the name of the place you're in."
+            );
+
+            api.AddSectionTitle(mod, () => "Winter");
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.LessSnowyWinter,
+                setValue: value => this.Config.LessSnowyWinter = value,
+                name: () => "Less snowy winter",
+                tooltip: () => "Keep patches of bare ground clear of snow all winter, instead of the game's all-white winter. How much snow there is: 'Snow cover'. The patches shrink on snowy days and turn green first when the thaw comes. Roofs, trees, rocks and cliffs keep their snow. Needs 'Change the map'."
+            );
+            api.AddNumberOption(
+                mod,
+                getValue: () => this.Config.WinterSnowCover,
+                setValue: value => this.Config.WinterSnowCover = value,
+                name: () => "Snow cover",
+                tooltip: () => "How much of the ground snow covers in a less snowy winter (turn on 'Less snowy winter'). 70% leaves a few bare patches here and there; lower leaves more bare ground. 100% is all of it, like the game's normal winter.",
+                min: 0f,
+                max: 1f,
+                interval: 0.05f,
+                formatValue: value => (value * 100f).ToString("0", CultureInfo.InvariantCulture) + "%"
+            );
+            api.AddTextOption(
+                mod,
+                getValue: () => this.Config.BareGround,
+                setValue: value => this.Config.BareGround = value,
+                name: () => "Bare ground",
+                tooltip: () => "How the bare ground looks in a less snowy winter. Dead grass: the game's autumn ground fades to dull, dry winter grass over the first days of winter. Green grass: the game's own green grass, a little muted. Autumn: the game's orange autumn ground.",
+                allowedValues: new[] { ModConfig.DeadGrass, ModConfig.GreenGrass, ModConfig.AutumnGround },
+                formatAllowedValue: value => value switch
+                {
+                    ModConfig.GreenGrass => "Green grass",
+                    ModConfig.AutumnGround => "Autumn",
+                    _ => "Dead grass"
+                }
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.SnowDusting,
+                setValue: value => this.Config.SnowDusting = value,
+                name: () => "Light snow on bare ground",
+                tooltip: () => "In a less snowy winter, the bare ground keeps a light dusting of snow (slightly covered) instead of being fully bare."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.EnableFootprints,
+                setValue: value => this.Config.EnableFootprints = value,
+                name: () => "Footprints in the snow",
+                tooltip: () => "You, other players, villagers, pets and farm animals leave footprints in the snow, which fade over a few hours (faster while it's snowing). They show wherever the ground looks snowy: all winter, and on the snow patches as the snow comes and goes."
+            );
 
             api.AddSectionTitle(mod, () => "Trees and buildings");
             api.AddBoolOption(
@@ -583,7 +825,7 @@ namespace GradualSeasons
                 getValue: () => this.Config.RampDays,
                 setValue: value => this.Config.RampDays = value,
                 name: () => "Ramp days",
-                tooltip: () => "How many days at the end of each season the next season creeps in (0 turns it off). The default 7 means days 22 to 28.",
+                tooltip: () => "How many days at the end of each season the next season creeps in (0 turns it off). The default 7 means days 22 to 28. To give one season change different days (like a longer autumn), set RampDaysByChange in config.json.",
                 min: 0,
                 max: ModConfig.MaxRampDays,
                 interval: 1
@@ -593,7 +835,7 @@ namespace GradualSeasons
                 getValue: () => this.Config.LingerDays,
                 setValue: value => this.Config.LingerDays = value,
                 name: () => "Linger days",
-                tooltip: () => "How many days at the start of each season the previous season lingers (0 turns it off). The default 3 means days 1 to 3.",
+                tooltip: () => "How many days at the start of each season the previous season lingers (0 turns it off). The default 3 means days 1 to 3. To give one season change different days, set LingerDaysByChange in config.json.",
                 min: 0,
                 max: ModConfig.MaxLingerDays,
                 interval: 1
@@ -608,6 +850,15 @@ namespace GradualSeasons
                 max: ModConfig.MaxStrength,
                 interval: 0.05f,
                 formatValue: value => value.ToString("0.00", CultureInfo.InvariantCulture) + "x"
+            );
+
+            api.AddSectionTitle(mod, () => "Controls");
+            api.AddKeybindList(
+                mod,
+                getValue: () => this.Config.HideChangesKey,
+                setValue: value => this.Config.HideChangesKey = value,
+                name: () => "Hold to hide the changes",
+                tooltip: () => "While you hold this key, the map, the ground details and the particles look like the plain game, so you can compare (trees and roof snow stay as they are). Not set by default."
             );
 
             api.AddSectionTitle(mod, () => "Troubleshooting");
@@ -652,8 +903,9 @@ namespace GradualSeasons
         /// <summary>Recalculate everything that depends on the config.</summary>
         private void ApplyConfig()
         {
+            this.SkippedLocations = this.Config.GetSkippedLocations();
             if (this.PreviewActive)
-                this.PreviewInfo = TransitionSchedule.Get(this.PreviewSeason, this.PreviewDay, this.Config.RampDays, this.Config.LingerDays);
+                this.PreviewInfo = SeasonCalendar.OnlyIfEnabled(TransitionSchedule.Get(this.PreviewSeason, this.PreviewDay, TransitionSchedule.RampDaysFor(this.PreviewSeason, this.Config), TransitionSchedule.LingerDaysFor(this.PreviewSeason, this.Config)), this.Config);
             if (Context.IsWorldReady)
                 this.RefreshDates(force: true);
 
@@ -760,6 +1012,12 @@ namespace GradualSeasons
                 return "you're indoors";
             if (location is Summit)
                 return "the summit has its own sky";
+            if (!this.Config.EnableFarmChanges && location.IsFarm)
+                return "the farm is turned off in the config (EnableFarmChanges)";
+            if (this.SkippedLocations.Count > 0 && (this.SkippedLocations.Contains(location.NameOrUniqueName) || this.SkippedLocations.Contains(location.Name)))
+                return "this place is turned off in the config (SkipLocations)";
+            if (this.Config.HideChangesKey.IsDown())
+                return "the hide key is held (HideChangesKey)";
             if (SeasonLock.KeepsOwnSeason(location))
                 return "this area keeps its own season";
             if (weatherEffect && SeasonLock.HasDryClimate(location))
@@ -790,7 +1048,7 @@ namespace GradualSeasons
                 return $"{effect}; not drawn here because {blocker ?? "there's no location"}";
 
             VanillaWeather weather = VanillaWeather.For(location);
-            ParticleTargets targets = ParticleLayer.ComputeTargets(shown, this.Config, weather);
+            ParticleTargets targets = ParticleLayer.ComputeTargets(shown, this.Config, weather, this.Ground.GetTreeShareOnScreen(location));
             this.Particles.GetScreenStatus(out _, out int alive);
 
             StringBuilder text = new();
@@ -858,6 +1116,23 @@ namespace GradualSeasons
         private static string OnOff(bool value)
         {
             return value ? "on" : "off";
+        }
+
+        /// <summary>Format days set for some season changes, like "FallToWinter 10".</summary>
+        /// <param name="days">The days by season change.</param>
+        private static string DescribeDays(Dictionary<string, int>? days)
+        {
+            if (days is null || days.Count == 0)
+                return "none";
+
+            StringBuilder text = new();
+            foreach ((string change, int count) in days)
+            {
+                if (text.Length > 0)
+                    text.Append(", ");
+                text.Append(change).Append(' ').Append(count);
+            }
+            return text.ToString();
         }
     }
 }

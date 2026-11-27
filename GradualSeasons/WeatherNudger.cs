@@ -118,6 +118,14 @@ namespace GradualSeasons
                 return;
             }
 
+            // this kind of weather change is turned off on its own
+            string? turnedOff = GetTurnedOffReason(config, rule.Kind);
+            if (turnedOff != null)
+            {
+                this.Record(config, today, tomorrowText, original, original, changed: false, $"{prefix} Rule \"{rule.Description}\" skipped: {turnedOff}, so it stays '{original}'.");
+                return;
+            }
+
             // another mod (like Seasons of Stardew) clears snow outside winter, so a snow day would just become a dry day
             if (rule.To == Game1.weather_snow && tomorrow.Season != Season.Winter && SeasonCalendar.SnowOnlyInWinter)
             {
@@ -187,6 +195,20 @@ namespace GradualSeasons
                 return $"'{forecast}' isn't one of the basic vanilla weathers (it may be a festival, wedding or another mod's custom weather)";
 
             return null;
+        }
+
+        /// <summary>Get why a season change's weather changes are turned off in the settings, if they are.</summary>
+        /// <param name="config">The mod settings.</param>
+        /// <param name="kind">The season change the weather rule belongs to.</param>
+        internal static string? GetTurnedOffReason(ModConfig config, TransitionKind kind)
+        {
+            return kind switch
+            {
+                TransitionKind.FallToWinter when !config.WeatherSnowInLateFall => "snow in late fall is turned off in the config (WeatherSnowInLateFall)",
+                TransitionKind.WinterToSpring when !config.WeatherThawAndColdSnaps => "the thaw and cold snaps are turned off in the config (WeatherThawAndColdSnaps)",
+                TransitionKind.SpringToSummer or TransitionKind.SummerToFall when !config.WeatherStorms => "storms are turned off in the config (WeatherStorms)",
+                _ => null
+            };
         }
 
         /// <summary>Get whether a forecast is one of the five basic vanilla weathers this mod understands.</summary>

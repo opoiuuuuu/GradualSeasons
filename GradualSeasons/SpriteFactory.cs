@@ -131,6 +131,15 @@ namespace GradualSeasons
         /// <summary>Ground cell 1: summer wildflowers with deep green grass.</summary>
         public const byte GroundSummerFlowers = 1;
 
+        /// <summary>Ground cell 2: a boot print in the snow, walking up, the foot on the left of the trail (flip it horizontally for the other foot, and vertically for walking down). It's centred on the cell.</summary>
+        public const byte GroundFootprintUp = 2;
+
+        /// <summary>Ground cell 3: a boot print in the snow, walking left, the foot on the upper side of the trail (flip it vertically for the other foot, and horizontally for walking right). It's centred on the cell.</summary>
+        public const byte GroundFootprintLeft = 3;
+
+        /// <summary>Ground cell 4: a small paw or hoof print in the snow (pets, farm animals and horses). It's centred on the cell.</summary>
+        public const byte GroundPawPrint = 4;
+
 
         /*********
         ** Pixel art
@@ -189,6 +198,10 @@ namespace GradualSeasons
             ('c', 0xC4D4E6FF), // wet snow at the edge of a melted patch
             ('t', 0x7A5A36FF), // wet earth
             ('T', 0x54402AFF), // dark wet earth
+
+            // footprints pressed into the snow
+            ('F', 0x59BEEAFF), // shadow in the print (the game's own snow shading)
+            ('E', 0x87D7FFFF), // soft edge of the print
 
             // flowers
             ('s', 0xFFDA3CFF), // buttercup yellow
@@ -336,7 +349,7 @@ namespace GradualSeasons
         // PARTICLE-CELLS-END
 
         // GROUND-CELLS-BEGIN
-        /// <summary>The ground decoration pixel art: two 16x16 cells (one map tile each at 4x zoom), top row first.</summary>
+        /// <summary>The ground decoration pixel art: five 16x16 cells (one map tile each at 4x zoom), top row first.</summary>
         /// <remarks>Snow, thaw and each season's ground colour come from the game's own tiles (see SeasonTileLayer), so they aren't here.</remarks>
         private static readonly string[][] GroundCells =
         {
@@ -380,6 +393,69 @@ namespace GradualSeasons
                 "................",
                 "................",
                 "................"
+            },
+
+            // 2: boot print in the snow, walking up, the foot on the left of the trail (toe at the top, turned a little outward)
+            new[]
+            {
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+                ".......EE.......",
+                ".......EFE......",
+                ".......EFE......",
+                "........FE......",
+                "........EE......",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................"
+            },
+
+            // 3: boot print in the snow, walking left, the foot on the upper side of the trail (toe on the left, turned a little outward)
+            new[]
+            {
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+                "......EEE.......",
+                "......EFFFE.....",
+                ".......EEEE.....",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................"
+            },
+
+            // 4: small paw or hoof print in the snow
+            new[]
+            {
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+                "........E.......",
+                ".......EFE......",
+                "........E.......",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................"
             }
         };
         // GROUND-CELLS-END
@@ -391,7 +467,7 @@ namespace GradualSeasons
         /// <summary>The falling particles (snow, leaves, petals, sleet).</summary>
         public static readonly SpriteSheet Particles = new("particle", "assets/particles.png", ParticleCellSize, ParticleCells);
 
-        /// <summary>The ground decorations (grass tufts and summer flowers).</summary>
+        /// <summary>The ground decorations (grass tufts, summer flowers and footprints in the snow).</summary>
         public static readonly SpriteSheet Ground = new("ground cover", "assets/ground.png", GroundCellSize, GroundCells);
 
 

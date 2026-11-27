@@ -32,13 +32,13 @@ PREVIEW_PATH = ROOT / "preview" / "particles_preview.png"
 PARTICLE_CELL = 8
 PARTICLE_COUNT = 10
 GROUND_CELL = 16
-GROUND_COUNT = 2
+GROUND_COUNT = 5
 PARTICLE_NAMES = [
     "snow S", "snow M", "snow L",
     "orange leaf", "red leaf", "yellow leaf", "brown leaf",
     "petal light", "petal deep", "sleet",
 ]
-GROUND_NAMES = ["grass tuft", "summer flowers"]
+GROUND_NAMES = ["grass tuft", "summer flowers", "footprint (up)", "footprint (left)", "paw print"]
 
 # cell indexes (same as SpriteFactory.cs)
 GRASS_TUFT, SUMMER_FLOWERS = 0, 1
@@ -294,7 +294,7 @@ def build_preview(particles, ground):
     top += particle_px + 46
 
     # ground decorations at 8x
-    draw.text((pad, top - 4), "ground.png (32x16) at 8x: ground decorations (one cell = one map tile in game)", font=title_font, fill=(60, 50, 40, 255))
+    draw.text((pad, top - 4), f"ground.png ({GROUND_CELL * GROUND_COUNT}x{GROUND_CELL}) at 8x: ground decorations and footprints (one cell = one map tile in game)", font=title_font, fill=(60, 50, 40, 255))
     top += 40
     for index in range(GROUND_COUNT):
         left = pad + index * (ground_px + gap)

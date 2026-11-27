@@ -25,7 +25,8 @@ summer. In late winter the thaw shows spring grass through the snow, and the wea
   through late fall, and bud through late winter. Snow builds up on the farmhouse and farm building roofs in late
   fall and melts in early spring.
 - **Falling particles.** Snow flurries, sleet, falling leaves and cherry petals, more each day, following each
-  area's own weather.
+  area's own weather and lit by the game's own light (darker at night and in the rain). Leaves and petals come
+  from the trees, so they're thick in a wood and sparse on the beach.
 - **The weather follows (host only).** Rainy days near winter can turn into snow days, storms calm down as fall
   arrives, and the thaw brings rain. The forecast is changed the same way the vanilla Rain Totem does it, so the
   TV forecast stays right and multiplayer stays in sync.
@@ -58,13 +59,27 @@ Edit `Mods/GradualSeasons/config.json` (created the first time you start the gam
 
 | Setting | Default | What it does |
 |---|---|---|
+| `EnableSpringToSummer`, `EnableSummerToFall`, `EnableFallToWinter`, `EnableWinterToSpring` | `true` | Blend that season change (off: it switches on day 1 like the base game). |
 | `EnableWeatherChanges` | `true` | Let transitions change tomorrow's forecast (host only). |
+| `WeatherSnowInLateFall`, `WeatherThawAndColdSnaps`, `WeatherStorms` | `true` | Each kind of weather change (need `EnableWeatherChanges`). |
 | `EnableParticles` | `true` | Draw the snow, sleet, leaf and petal particles. |
+| `EnableFallingSnow`, `EnableFallingLeaves`, `EnableFallingPetals` | `true` | Each kind of falling particle (needs `EnableParticles`). |
 | `EnableMapChanges` | `true` | Turn the map into the next season gradually, plus fallen leaves, petals and flowers. |
+| `EnableWaterChanges`, `EnableFallenLeaves`, `EnableSummerFlowers` | `true` | Water colour changes, fallen leaves and petals, and summer flowers (need `EnableMapChanges`). |
+| `ChangeObjectsBitByBit` | `true` | Trees and small things drawn on the map (bushes, market stalls, signs, rocks) change bit by bit in leaf-sized clumps, like the game's own trees, instead of a patch edge cutting through them (needs `EnableMapChanges`). |
+| `EnableFarmChanges` | `true` | The farm changes too. |
+| `SkipLocations` | `""` | Places to leave alone, as location names separated by commas. |
 | `EnableTreeAndBuildingChanges` | `true` | Blend trees (and buildings with their own seasonal look) toward the next season. |
 | `EnableRoofSnow` | `true` | Snow on the farmhouse and farm building roofs in late fall and winter. |
+| `LessSnowyWinter` | `false` | Keep patches of bare ground clear of snow all winter (off: the game's all-white winter). |
+| `WinterSnowCover` | `0.7` | How much of the ground snow covers in a less snowy winter (0–1). |
+| `BareGround` | `DeadGrass` | How the bare ground looks in a less snowy winter: `DeadGrass`, `GreenGrass` or `Autumn`. |
+| `EnableFootprints` | `true` | Footprints in the snow (yours, other players', villagers', pets' and farm animals'), fading over a few hours. |
+| `SnowDusting` | `false` | The bare ground keeps a light dusting of snow instead of being fully bare. |
 | `RampDays` | `7` | Days at the end of each season when the next one creeps in (0–14). |
 | `LingerDays` | `3` | Days at the start of each season when the old one lingers (0–7). |
+| `RampDaysByChange`, `LingerDaysByChange` | `{}` | Different days for some season changes, like `{ "FallToWinter": 10 }`. |
+| `HideChangesKey` | `""` | Hold to hide the changes and compare with the plain game. |
 | `Strength` | `1.0` | Multiplies every chance, particle count and how fast things change (0–2). |
 | `MaxParticles` | `150` | Most particles of one kind on screen. |
 | `ShowDuringFestivals` | `false` | Also show particles and map changes during festivals. |
@@ -91,9 +106,10 @@ The code is in [`GradualSeasons/`](GradualSeasons). The main ideas:
 | `TransitionSchedule.cs` | Works out how far into a transition any date is (and reads Seasons of Stardew's months). |
 | `WeatherNudger.cs` | Host only: may change tomorrow's forecast, using a chance table seeded from the save and the day. |
 | `ParticleLayer.cs` | Draws the falling snow, sleet, leaves and petals. |
-| `SeasonTileLayer.cs` | The map change. For every map tile it draws the other season's version of that tile, but only where a smooth noise pattern says that spot has turned. The pattern is computed per pixel across the whole map, so the patches have natural edges that don't follow the tile grid, and every map layer turns together. |
+| `SeasonTileLayer.cs` | The map change. For every map tile it draws the other season's version of that tile, but only where a smooth noise pattern says that spot has turned. The pattern is computed per pixel across the whole map, so the patches have natural edges that don't follow the tile grid, and every map layer turns together. Trees and small things drawn on the map (whole pieces of tile sheet art placed as they are) change bit by bit in leaf-sized clumps instead, timed by where the patches are. |
 | `VanillaArt.cs` | Reads the game's own images straight from its Content folder and compares them with the images the game is actually using, to find art that another mod changed for the current season only. That art is kept until day 1 instead of being painted over (see below). |
 | `GroundLayer.cs` | Fallen leaves, fallen petals and summer wildflowers. |
+| `FootprintLayer.cs` | Footprints in the snow: follows everyone walking in the current place, drops a print every few steps where the ground looks snowy (the same patches as the map change), and fades them. |
 | `TextureBlender.cs` | Blends tree and building textures toward the next season in leaf-sized clumps (in memory, through SMAPI's content API). |
 | `RoofSnow.cs` | Snow on farm building roofs, using the game's paint masks to find exactly which pixels are roof. |
 | `SpriteFactory.cs` | The mod's own pixel art (particles, flowers) as text grids, plus loading the PNGs. |

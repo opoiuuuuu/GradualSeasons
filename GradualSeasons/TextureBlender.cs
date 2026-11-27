@@ -185,8 +185,18 @@ namespace GradualSeasons
             if (nextShare >= 1f)
                 return 1f;
 
-            float rank = OrderQuantiles.GetShare(GetPixelOrder(seed, x, y));
+            float rank = GetPixelRank(seed, x, y);
             return Math.Clamp((nextShare - rank) / FadeBand + 0.5f, 0f, 1f);
+        }
+
+        /// <summary>Get a pixel's place in the order pixels change to the next season's look (see <see cref="GetPixelOrder"/>), from 0 (first) to 1 (last).</summary>
+        /// <param name="seed">The seed.</param>
+        /// <param name="x">The pixel X position.</param>
+        /// <param name="y">The pixel Y position.</param>
+        /// <remarks>Also used for the trees and small things drawn on the map (see <see cref="SeasonTileLayer"/>), so they change in the same leaf-sized clumps.</remarks>
+        internal static float GetPixelRank(uint seed, int x, int y)
+        {
+            return OrderQuantiles.GetShare(GetPixelOrder(seed, x, y));
         }
 
 
@@ -214,7 +224,7 @@ namespace GradualSeasons
             {
                 // how far everything has turned to the next season (keeps rising across the season change)
                 bool ramp = info.Phase == TransitionPhase.Ramp;
-                float next = TransitionSchedule.GetBlendShare(info, config.RampDays, config.LingerDays);
+                float next = TransitionSchedule.GetBlendShare(info, config);
                 float nextShare = Math.Clamp(ramp ? next * config.Strength : 1f - (1f - next) * config.Strength, 0f, 1f);
                 if ((ramp && nextShare > 0f) || (!ramp && nextShare < 1f))
                 {
@@ -291,7 +301,7 @@ namespace GradualSeasons
                 return season == Season.Winter ? 1f : 0f;
 
             bool ramp = info.Phase == TransitionPhase.Ramp;
-            float next = TransitionSchedule.GetBlendShare(info, config.RampDays, config.LingerDays);
+            float next = TransitionSchedule.GetBlendShare(info, config);
             float nextShare = Math.Clamp(ramp ? next * config.Strength : 1f - (1f - next) * config.Strength, 0f, 1f);
             if (info.ToSeason == Season.Winter)
                 return nextShare;

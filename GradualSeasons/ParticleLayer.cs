@@ -143,12 +143,6 @@ namespace GradualSeasons
         /// <summary>The largest time step simulated in one frame, so a lag spike doesn't teleport particles.</summary>
         private const float MaxStepSeconds = 0.1f;
 
-        /// <summary>The particle brightness at night.</summary>
-        private const float NightBrightness = 0.6f;
-
-        /// <summary>The particle brightness multiplier when it's raining (the world is darker).</summary>
-        private const float RainBrightness = 0.85f;
-
         /// <summary>A full circle in radians.</summary>
         private const float TwoPi = MathF.PI * 2f;
 
@@ -195,14 +189,15 @@ namespace GradualSeasons
             state.LayerAlpha = 0f;
         }
 
-        /// <summary>Update and draw the particles for the current screen. Call this from <c>Display.RenderedWorld</c>.</summary>
+        /// <summary>Update and draw the particles for the current screen. Call this while the game draws its own weather (<c>Display.RenderedStep</c> for <c>RenderSteps.World_Weather</c>), so the game's lighting darkens them at night and in the rain like its own rain and snow.</summary>
         /// <param name="spriteBatch">The sprite batch being drawn.</param>
         /// <param name="texture">The particle sprite sheet.</param>
         /// <param name="info">The transition state whose particles to show.</param>
         /// <param name="config">The mod settings.</param>
         /// <param name="location">The current location (outdoors, in the valley).</param>
         /// <param name="enabled">Whether particles are wanted at all; if not, any visible particles fade out.</param>
-        public void Draw(SpriteBatch spriteBatch, Texture2D texture, in TransitionInfo info, ModConfig config, GameLocation location, bool enabled)
+        /// <param name="treeShare">How wooded the area on screen is, from 0 to 1 (fewer leaves and petals where there are few trees).</param>
+        public void Draw(SpriteBatch spriteBatch, Texture2D texture, in TransitionInfo info, ModConfig config, GameLocation location, bool enabled, float treeShare = 1f)
         {
             ScreenState state = this.Screens.Value;
             this.Prepare(state, config.MaxParticles);
@@ -220,7 +215,7 @@ namespace GradualSeasons
 
             // what should be visible
             VanillaWeather weather = VanillaWeather.For(location);
-            ParticleTargets targets = enabled ? ComputeTargets(info, config, weather) : default;
+            ParticleTargets targets = enabled ? ComputeTargets(info, config, weather, treeShare) : default;
             state.Targets = targets;
             if (targets.Leaves > 0)
                 state.LeafPalette = targets.LeafPalette;
@@ -268,7 +263,8 @@ namespace GradualSeasons
             if (state.Clock > 3600f)
                 state.Clock -= 3600f;
 
-            StepContext context = new(spriteBatch, texture, state, deltaTime, cameraX, cameraY, width, height, GetWind(state.Clock), GetTint(location, weather.Raining));
+            // (no tint: the game's own lighting darkens the particles at dusk, at night and in the rain, since they're drawn with its weather)
+            StepContext context = new(spriteBatch, texture, state, deltaTime, cameraX, cameraY, width, height, GetWind(state.Clock), Color.White);
 
             int active = 0;
             active += Step(context, state.Snow, targets.Snow, ParticleKind.Snow);
@@ -292,7 +288,8 @@ namespace GradualSeasons
         /// <param name="info">The transition state whose particles to show.</param>
         /// <param name="config">The mod settings.</param>
         /// <param name="weather">The vanilla weather visible right now.</param>
-        public static ParticleTargets ComputeTargets(in TransitionInfo info, ModConfig config, in VanillaWeather weather)
+        /// <param name="treeShare">How wooded the area on screen is, from 0 to 1 (see <see cref="GroundLayer.GetTreeShareOnScreen"/>). Leaves and petals come off trees, so there are fewer where there are few trees (like on the beach).</param>
+        public static ParticleTargets ComputeTargets(in TransitionInfo info, ModConfig config, in VanillaWeather weather, float treeShare = 1f)
         {
             ParticleTargets targets = default;
             if (!info.IsActive || config.MaxParticles <= 0 || config.Strength <= 0f || weather.GreenRain)
@@ -356,6 +353,17 @@ namespace GradualSeasons
                     break;
             }
 
+            // the kinds turned off in the settings
+            if (!config.EnableFallingSnow)
+            {
+                targets.Snow = 0;
+                targets.Sleet = 0;
+            }
+            if (!config.EnableFallingLeaves)
+                targets.Leaves = 0;
+            if (!config.EnableFallingPetals)
+                targets.Petals = 0;
+
             // never add a particle type vanilla is already showing
             if (snowing || weather.DebrisType == WeatherDebris.snow)
                 targets.Snow = 0;
@@ -371,6 +379,14 @@ namespace GradualSeasons
             {
                 targets.Leaves = 0;
                 targets.Petals = 0;
+            }
+
+            // leaves and petals come off trees: fewer where there are few trees
+            float wooded = Math.Clamp(treeShare, 0f, 1f);
+            if (wooded < 1f)
+            {
+                targets.Leaves = (int)MathF.Round(targets.Leaves * wooded);
+                targets.Petals = (int)MathF.Round(targets.Petals * wooded);
             }
 
             return targets;
@@ -696,33 +712,6 @@ namespace GradualSeasons
         {
             float gust = MathF.Sin(clock * 0.23f) * (0.6f + 0.4f * MathF.Sin(clock * 0.71f + 1.3f));
             return -12f + 9f * gust;
-        }
-
-        /// <summary>Get the colour to multiply particles by: dimmer in the evening and at night, and a little dimmer in the rain.</summary>
-        /// <param name="location">The current location.</param>
-        /// <param name="raining">Whether it's raining.</param>
-        private static Color GetTint(GameLocation location, bool raining)
-        {
-            int now = ToMinutes(Game1.timeOfDay);
-            int duskStart = ToMinutes(Game1.getStartingToGetDarkTime(location));
-            int dark = ToMinutes(Game1.getTrulyDarkTime(location));
-
-            float brightness = 1f;
-            if (now >= dark)
-                brightness = NightBrightness;
-            else if (now > duskStart && dark > duskStart)
-                brightness = 1f + (NightBrightness - 1f) * ((now - duskStart) / (float)(dark - duskStart));
-
-            if (raining)
-                brightness *= RainBrightness;
-
-            return new Color(brightness, brightness, brightness, 1f);
-        }
-
-        /// <summary>Convert a game time like 1830 into minutes since midnight.</summary>
-        private static int ToMinutes(int time)
-        {
-            return (time / 100) * 60 + time % 100;
         }
 
         /// <summary>Wrap a value into the range [min, min + span).</summary>
