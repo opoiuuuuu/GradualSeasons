@@ -73,7 +73,9 @@ namespace GradualSeasons
         /// <summary>Follow the characters in the current location and leave prints where they walk on snow. Call this every tick.</summary>
         /// <param name="location">The current location.</param>
         /// <param name="isSnowy">Whether the ground at a spot (in game pixels) looks like snow right now.</param>
-        public void Update(GameLocation location, Func<int, int, bool> isSnowy)
+        /// <param name="leavePrints">Whether to leave footprints (they can be turned off while the paths stay on).</param>
+        /// <param name="paths">The paths each step wears into the snow, or <c>null</c> for none.</param>
+        public void Update(GameLocation location, Func<int, int, bool> isSnowy, bool leavePrints = true, SnowPaths? paths = null)
         {
             ScreenState state = this.GetState();
             state.Tick++;
@@ -92,7 +94,7 @@ namespace GradualSeasons
             foreach (Farmer farmer in location.farmers)
             {
                 if (!farmer.isRidingHorse() && !farmer.hidden.Value)
-                    this.Follow(state, place, farmer, StepKind.Person, isSnowy);
+                    this.Follow(state, place, farmer, StepKind.Person, isSnowy, leavePrints, paths);
             }
             foreach (NPC npc in location.characters)
             {
@@ -104,10 +106,10 @@ namespace GradualSeasons
                     Pet or JunimoHarvester => StepKind.Animal,
                     _ => StepKind.Person
                 };
-                this.Follow(state, place, npc, kind, isSnowy);
+                this.Follow(state, place, npc, kind, isSnowy, leavePrints, paths);
             }
             foreach (FarmAnimal animal in location.animals.Values)
-                this.Follow(state, place, animal, StepKind.Animal, isSnowy);
+                this.Follow(state, place, animal, StepKind.Animal, isSnowy, leavePrints, paths);
 
             // forget characters that left now and then
             if (state.Tick % 120 == 0 && state.Walkers.Count > 0)
@@ -239,7 +241,7 @@ namespace GradualSeasons
         }
 
         /// <summary>Follow one character and leave a print if it's walked far enough on snow.</summary>
-        private void Follow(ScreenState state, Place place, Character who, StepKind kind, Func<int, int, bool> isSnowy)
+        private void Follow(ScreenState state, Place place, Character who, StepKind kind, Func<int, int, bool> isSnowy, bool leavePrints, SnowPaths? paths)
         {
             Rectangle box = who.GetBoundingBox();
             if (box.IsEmpty)
@@ -275,6 +277,11 @@ namespace GradualSeasons
                 return;
             Vector2 tile = new(MathF.Floor(at.X / 16f), MathF.Floor(at.Y / 16f));
             if (place.Location.terrainFeatures.TryGetValue(tile, out TerrainFeature? feature) && feature is Flooring or HoeDirt)
+                return;
+
+            // each step wears the snow down a little, so a way walked again and again becomes a trodden path
+            paths?.Step(place.Location, at.X, at.Y, kind switch { StepKind.Horse => SnowPaths.HorseWear, StepKind.Animal => SnowPaths.AnimalWear, _ => SnowPaths.PersonWear });
+            if (!leavePrints)
                 return;
 
             // which way the print points

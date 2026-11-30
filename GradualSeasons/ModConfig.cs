@@ -47,6 +47,9 @@ namespace GradualSeasons
         /// <summary>Whether snow may turn to rain as the thaw starts in late winter, and rain back to snow in an early-spring cold snap (needs <see cref="EnableWeatherChanges"/>).</summary>
         public bool WeatherThawAndColdSnaps { get; set; } = true;
 
+        /// <summary>Whether snow can still fall in the first days of spring: light flurries on dry days, and the odd late cold snap turning rain into a snow day (that part also needs <see cref="WeatherThawAndColdSnaps"/>). Off: no snow falls in spring, while the last snow on the ground still melts away gradually.</summary>
+        public bool EnableSpringSnowfall { get; set; } = true;
+
         /// <summary>Whether storms may build in late spring and early fall and calm in late summer (needs <see cref="EnableWeatherChanges"/>).</summary>
         public bool WeatherStorms { get; set; } = true;
 
@@ -64,6 +67,9 @@ namespace GradualSeasons
 
         /// <summary>Whether the map gradually turns into the next season during transitions (the game's own next-season ground, water, cliffs, town roofs and map trees in patches), with fallen leaves, petals and flowers on top.</summary>
         public bool EnableMapChanges { get; set; } = true;
+
+        /// <summary>Whether the things standing on the map (the town's buildings and roofs, cliffs, fences, map trees, signs and stalls) change gradually too, not only the ground (needs <see cref="EnableMapChanges"/>). Turn this off for mods that redraw them in 3D and can't show the changes (like Dynamic Shader's 3D Perspective): they then switch on day 1 like in the plain game, while the ground still changes gradually.</summary>
+        public bool EnableMapBuildingsAndTrees { get; set; } = true;
 
         /// <summary>Whether ponds, rivers and the sea slowly take on the next season's colour (needs <see cref="EnableMapChanges"/>). Their banks follow the patches either way.</summary>
         public bool EnableWaterChanges { get; set; } = true;
@@ -103,6 +109,9 @@ namespace GradualSeasons
 
         /// <summary>Whether you, other players, villagers, pets and farm animals leave footprints in the snow, which fade over a few hours (faster while it's snowing). They show wherever the ground looks snowy: all winter, and on the snow patches as the snow comes and goes.</summary>
         public bool EnableFootprints { get; set; } = true;
+
+        /// <summary>Whether the ways people and animals keep walking wear into trodden paths in the snow, which build up over the days and fade where nobody walks or fresh snow falls.</summary>
+        public bool EnableSnowPaths { get; set; } = true;
 
         /// <summary>The <see cref="BareGround"/> value for dull dry winter grass.</summary>
         public const string DeadGrass = "DeadGrass";

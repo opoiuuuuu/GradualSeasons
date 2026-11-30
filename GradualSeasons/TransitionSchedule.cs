@@ -400,7 +400,17 @@ namespace GradualSeasons
         /// <param name="config">The mod settings.</param>
         public static TransitionInfo GetToday(ModConfig config)
         {
-            return OnlyIfEnabled(TransitionSchedule.Get(Game1.season, Game1.dayOfMonth, GetMonth(), MonthsPerSeason, TransitionSchedule.RampDaysFor(Game1.season, config), TransitionSchedule.LingerDaysFor(Game1.season, config)), config);
+            return NotBeforeTheStart(OnlyIfEnabled(TransitionSchedule.Get(Game1.season, Game1.dayOfMonth, GetMonth(), MonthsPerSeason, TransitionSchedule.RampDaysFor(Game1.season, config), TransitionSchedule.LingerDaysFor(Game1.season, config)), config), Game1.year);
+        }
+
+        /// <summary>Leave out the previous season lingering in a save's first spring: a new game starts in spring with no winter before it, so there's no snow left to melt (or cold snaps to bring it back).</summary>
+        /// <param name="info">The transition state for the date.</param>
+        /// <param name="year">The date's year.</param>
+        internal static TransitionInfo NotBeforeTheStart(in TransitionInfo info, int year)
+        {
+            return year <= 1 && info.Phase == TransitionPhase.Linger && info.Season == Season.Spring
+                ? TransitionInfo.NoneFor(info.Season, info.Day)
+                : info;
         }
 
         /// <summary>Get a date's transition state, or none if that season change is turned off in the settings.</summary>
@@ -425,12 +435,12 @@ namespace GradualSeasons
             if (Game1.dayOfMonth >= WorldDate.DaysPerMonth && month < MonthsPerSeason)
             {
                 tomorrow = new WorldDate(Game1.year, Game1.season, 1);
-                return OnlyIfEnabled(TransitionSchedule.Get(Game1.season, 1, month + 1, MonthsPerSeason, TransitionSchedule.RampDaysFor(Game1.season, config), TransitionSchedule.LingerDaysFor(Game1.season, config)), config);
+                return NotBeforeTheStart(OnlyIfEnabled(TransitionSchedule.Get(Game1.season, 1, month + 1, MonthsPerSeason, TransitionSchedule.RampDaysFor(Game1.season, config), TransitionSchedule.LingerDaysFor(Game1.season, config)), config), Game1.year);
             }
 
             tomorrow.TotalDays++;
             int tomorrowMonth = Game1.dayOfMonth >= WorldDate.DaysPerMonth ? 1 : month;
-            return OnlyIfEnabled(TransitionSchedule.Get(tomorrow.Season, tomorrow.DayOfMonth, tomorrowMonth, MonthsPerSeason, TransitionSchedule.RampDaysFor(tomorrow.Season, config), TransitionSchedule.LingerDaysFor(tomorrow.Season, config)), config);
+            return NotBeforeTheStart(OnlyIfEnabled(TransitionSchedule.Get(tomorrow.Season, tomorrow.DayOfMonth, tomorrowMonth, MonthsPerSeason, TransitionSchedule.RampDaysFor(tomorrow.Season, config), TransitionSchedule.LingerDaysFor(tomorrow.Season, config)), config), tomorrow.Year);
         }
 
         /// <summary>Describe the month for status output, or an empty string in the base game.</summary>

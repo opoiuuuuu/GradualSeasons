@@ -119,7 +119,7 @@ namespace GradualSeasons
             }
 
             // this kind of weather change is turned off on its own
-            string? turnedOff = GetTurnedOffReason(config, rule.Kind);
+            string? turnedOff = GetTurnedOffReason(config, rule.Kind, rule.Phase, rule.To);
             if (turnedOff != null)
             {
                 this.Record(config, today, tomorrowText, original, original, changed: false, $"{prefix} Rule \"{rule.Description}\" skipped: {turnedOff}, so it stays '{original}'.");
@@ -200,12 +200,15 @@ namespace GradualSeasons
         /// <summary>Get why a season change's weather changes are turned off in the settings, if they are.</summary>
         /// <param name="config">The mod settings.</param>
         /// <param name="kind">The season change the weather rule belongs to.</param>
-        internal static string? GetTurnedOffReason(ModConfig config, TransitionKind kind)
+        /// <param name="phase">Whether the rule is for the end of the old season or the start of the new one.</param>
+        /// <param name="to">The weather the rule changes the forecast to.</param>
+        internal static string? GetTurnedOffReason(ModConfig config, TransitionKind kind, TransitionPhase phase = TransitionPhase.Ramp, string? to = null)
         {
             return kind switch
             {
                 TransitionKind.FallToWinter when !config.WeatherSnowInLateFall => "snow in late fall is turned off in the config (WeatherSnowInLateFall)",
                 TransitionKind.WinterToSpring when !config.WeatherThawAndColdSnaps => "the thaw and cold snaps are turned off in the config (WeatherThawAndColdSnaps)",
+                TransitionKind.WinterToSpring when phase == TransitionPhase.Linger && to == Game1.weather_snow && !config.EnableSpringSnowfall => "snowfall in early spring is turned off in the config (EnableSpringSnowfall)",
                 TransitionKind.SpringToSummer or TransitionKind.SummerToFall when !config.WeatherStorms => "storms are turned off in the config (WeatherStorms)",
                 _ => null
             };

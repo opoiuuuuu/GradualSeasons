@@ -1,5 +1,43 @@
 # Changelog
 
+## 1.2.2
+
+- **New:** "Snowfall in early spring" setting (`EnableSpringSnowfall`, on by default). Turn it off and no snow falls
+  in spring (no light flurries and no cold snaps turning rain into a snow day), while the last of winter's snow on the
+  ground still melts away gradually.
+- **Fixed:** With SDV-Radiance's SheetUpscale option on, the season patches (and the worn paths in the snow) no longer
+  show as broken or missing squares of tiles until Radiance is turned off and on again (F7).
+
+## 1.2.1
+
+- **New:** Worn paths in the snow. The ways you, other players, villagers, pets and farm animals keep walking wear
+  into trodden paths, in the light blue of the game's own snowy paths, with boot dents where they're busiest, while
+  places nobody walks keep their fresh snow. Paths build up over the days, fade a little each night and mostly
+  disappear under fresh snow, and the host's are kept in the save. They form in the place you're in. Turn them off
+  with "Worn paths in the snow" (`EnableSnowPaths`).
+- **New:** "Buildings, cliffs and map trees" setting (`EnableMapBuildingsAndTrees`, on by default). Turn it off so
+  only the ground changes gradually, while the town's buildings and roofs, cliffs, fences and the big trees drawn on
+  the map switch on day 1 like in the plain game. Use it with Dynamic Shader's 3D Perspective, which can't show the
+  changes on those.
+- **Fixed:** The edges of the season patches no longer run as long, nearly straight lines in some places (like down
+  the middle of the grass bed by the town square in late spring, where the spring and summer grass met in a line):
+  every edge now wanders like real grass and snow.
+- **Fixed:** Buildings from a retexture that only changes the current season (like Elle's Town Buildings) no longer
+  show another building through them near the end of a season when another mod changes the next season's look too
+  (like the snowy winter town of Elle's Seasonal Vanilla Buildings, or a second building retexture). They keep their
+  look until the season changes, while the ground around them still changes gradually.
+- **Fixed:** In late winter, the snowy look of those retextured buildings no longer melts away into the plain game's
+  spring buildings: it changes on day 1 with the rest of the building. Snow that mods add to the game's own buildings
+  (like Elle's Seasonal Vanilla Buildings') still melts gradually.
+- **Fixed:** Decorations drawn into the maps that are a different thing each season (like the flower bed by the town
+  square, which holds pumpkins and hay bales in fall and a decorated tree in winter, or the crops in the town's garden
+  plots) now switch as a whole on the first day of the season, like in the plain game, while the ground around them
+  still changes gradually. Before, the next season's decoration arrived half at a time.
+- **Fixed:** With Elle's Town Buildings and Elle's Seasonal Vanilla Buildings together, the frozen town fountain no
+  longer thaws into square blocks of ice in late winter.
+- **Fixed:** A new game no longer starts with winter's snow lingering on the ground in its first days of spring, or
+  with early-spring cold snaps that first spring (there was no winter before it).
+
 ## 1.2.0
 
 - **New:** "Less snowy winter" setting (`LessSnowyWinter`, off by default, so winter stays the game's normal all-white

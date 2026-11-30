@@ -210,6 +210,15 @@ namespace GradualSeasons
         /// <summary>The fewest visible pixels a version of a map tile needs for its score to count (see <see cref="GetRedrawnShare"/>). A tile that's nearly empty in a season can't show how a recolour treats it.</summary>
         internal const int MinVisiblePixels = 32;
 
+        /// <summary>The fewest visible pixels a map tile next to a tile redrawn for this season needs for its own score to count when it's checked to join it (see <see cref="Find"/>). Its neighbour shows it's part of the same redrawn art, so a small piece is enough, like the tip of a redrawn roof.</summary>
+        internal const int MinSpreadPixels = 8;
+
+        /// <summary>The share of a tile's kept pixels that must be snow or ice over what's water in the other season for the tile to count as ice on the water (see <see cref="IsIceOverWater"/>).</summary>
+        internal const float IceOverWaterShare = 0.75f;
+
+        /// <summary>How much more differently this season's art and the other season's draw a map tile than the game's own two versions do (leaving out snow and ice) for the other season's art to count as a different drawing (see <see cref="IsRedrawnUnlikeOtherSeason"/>).</summary>
+        internal const float OtherDrawingMargin = 0.2f;
+
         /// <summary>The most map tiles in a group of tiles closed in by kept tiles that are kept along with them (see <see cref="KeepEnclosedTiles"/>). A bigger area is more likely a separate piece of art.</summary>
         internal const int MaxEnclosedTiles = 12;
 
@@ -218,6 +227,9 @@ namespace GradualSeasons
 
         /// <summary>The share of each tile's pixels that are kept, by the tile's top-left pixel index (filled as tiles are asked for).</summary>
         private readonly System.Collections.Generic.Dictionary<int, float> TileShares = new();
+
+        /// <summary>Whether each tile's kept pixels are mostly ice on the water (see <see cref="IsIceOverWater"/>), by the tile's top-left pixel index (filled as tiles are asked for).</summary>
+        private readonly System.Collections.Generic.Dictionary<int, bool> IceTiles = new();
 
 
         /*********
@@ -265,9 +277,13 @@ namespace GradualSeasons
         /// a redrawn roof), the game's own version of the other season would show through in patches. So each tile is also
         /// checked against the game's own art in a way a recolour can't hide (see <see cref="GetRedrawnShare"/>): a tile this
         /// season redrew but no other season did is kept whole (a recolour painted by hand treats every season alike, so its
-        /// own shading doesn't count). Then tiles that would change but are closed in by kept tiles
-        /// (like a flat snowy part of a redrawn roof) are kept too (see <see cref="KeepEnclosedTiles"/>). The snow check above
-        /// still applies, so Elle's or SVE's snow on the game's own buildings melts as before.
+        /// own shading doesn't count). So is a tile this season redrew whose other season's art is another drawing, where the
+        /// game draws both seasons alike apart from snow (see <see cref="IsRedrawnUnlikeOtherSeason"/>): that's a retexture like
+        /// that on top of another mod that changes the other season too (like Elle's Town Buildings with Elle's Seasonal Vanilla
+        /// Buildings), where the other season can't vouch for the redrawn art. Then tiles that would change but are closed in by
+        /// kept tiles (like a flat snowy part of a redrawn roof) are kept too (see <see cref="KeepEnclosedTiles"/>). The snow
+        /// check above still applies, so Elle's or SVE's snow on the game's own buildings melts as before; but a tile redrawn
+        /// beyond its snow keeps its look until the season changes, since under its snow the other season has another drawing.
         /// </remarks>
         public static KeptPixels? Find(SeasonArt current, SeasonArt other, System.Collections.Generic.IReadOnlyList<SeasonArt> rest, bool mapTiles = false)
         {
@@ -277,6 +293,7 @@ namespace GradualSeasons
             int blockColumns = (columns + TileSize - 1) / TileSize;
             int blockRows = (rows + TileSize - 1) / TileSize;
             bool[] keptBlock = new bool[blockColumns * blockRows];
+            bool[] redrawnBlock = new bool[blockColumns * blockRows];
             int[] keptInBlock = new int[blockColumns * blockRows];
             int[] snowInBlock = new int[blockColumns * blockRows];
             int[] candidates = new int[TileSize * TileSize];
@@ -290,32 +307,26 @@ namespace GradualSeasons
                     int right = Math.Min(left + TileSize, columns);
 
                     // a map tile this season's art redrew but the other season's didn't is kept whole, so the game's own version
-                    // of it never shows through in patches (whatever recolour is installed)
-                    if (scratch != null && IsRedrawnThisSeasonOnly(current, other, rest, left, top, scratch))
+                    // of it never shows through in patches (whatever recolour is installed); and so is one whose other season's art
+                    // is a different drawing, like the game's own building from another mod that changes that season too
+                    bool whole = false;
+                    bool redrawn = false;
+                    if (scratch != null)
+                    {
+                        if (IsRedrawnThisSeasonOnly(current, other, rest, left, top, scratch))
+                        {
+                            whole = true;
+                            redrawn = IsRedrawnBeyondSnow(current, left, top, scratch);
+                        }
+                        else if (IsRedrawnUnlikeOtherSeason(current, other, left, top, scratch))
+                            whole = redrawn = true;
+                    }
+                    if (whole)
                     {
                         keep ??= new bool[current.Width * current.Height];
-                        int counted = 0;
-                        int snowy = 0;
-                        for (int y = top; y < bottom; y++)
-                        {
-                            for (int x = left; x < right; x++)
-                            {
-                                int index = y * current.Width + x;
-                                keep[index] = true;
-
-                                // for the snow check below, count what this season's art changed that looks different in the other season
-                                Color now = current.Pixels[index];
-                                Color then = other.Pixels[y * other.Width + x];
-                                if (SeasonTileLayer.LooksSame(now, then) || !current.IsChanged(x, y))
-                                    continue;
-                                counted++;
-                                if (LooksWintry(now) && !LooksWintry(then))
-                                    snowy++;
-                            }
-                        }
+                        KeepWholeTile(keep, current, other, left, top, bottom, right, out keptInBlock[block], out snowInBlock[block]);
                         keptBlock[block] = true;
-                        keptInBlock[block] = counted;
-                        snowInBlock[block] = snowy;
+                        redrawnBlock[block] = redrawn;
                         continue;
                     }
 
@@ -365,7 +376,44 @@ namespace GradualSeasons
             if (keep is null)
                 return null;
 
-            // groups of touching areas that are mostly snow or ice follow the season after all
+            // from the tiles redrawn beyond their snow, spread to the tiles around them that this season's art redrew too but that
+            // couldn't be judged on their own, like the edge of a redrawn roof that's nearly all snow in the other season's art
+            if (scratch != null)
+            {
+                System.Collections.Generic.Queue<int> spread = new();
+                for (int block = 0; block < redrawnBlock.Length; block++)
+                {
+                    if (redrawnBlock[block])
+                        spread.Enqueue(block);
+                }
+                while (spread.Count > 0)
+                {
+                    int block = spread.Dequeue();
+                    int blockX = block % blockColumns;
+                    int blockY = block / blockColumns;
+                    for (int side = 0; side < 4; side++)
+                    {
+                        int nx = blockX + (side == 0 ? -1 : side == 1 ? 1 : 0);
+                        int ny = blockY + (side == 2 ? -1 : side == 3 ? 1 : 0);
+                        if (nx < 0 || ny < 0 || nx >= blockColumns || ny >= blockRows)
+                            continue;
+                        int neighbour = ny * blockColumns + nx;
+                        int left = nx * TileSize;
+                        int top = ny * TileSize;
+                        if (redrawnBlock[neighbour] || top + TileSize > rows || left + TileSize > columns || !ContainsTile(current, left, top) || !IsRedrawnBeyondSnow(current, left, top, scratch, MinSpreadPixels))
+                            continue;
+
+                        KeepWholeTile(keep, current, other, left, top, top + TileSize, left + TileSize, out keptInBlock[neighbour], out snowInBlock[neighbour]);
+                        keptBlock[neighbour] = true;
+                        redrawnBlock[neighbour] = true;
+                        spread.Enqueue(neighbour);
+                    }
+                }
+            }
+
+            // groups of touching areas that are mostly snow or ice follow the season after all (but not tiles redrawn beyond their
+            // snow, like a retextured building with its own snowy roof: what's under the snow in the other season's art is another
+            // drawing, so the building keeps its look until the season changes)
             bool[] seen = new bool[keptBlock.Length];
             System.Collections.Generic.List<int> group = new();
             System.Collections.Generic.Stack<int> pending = new();
@@ -382,9 +430,10 @@ namespace GradualSeasons
                 while (pending.Count > 0)
                 {
                     int block = pending.Pop();
-                    group.Add(block);
                     groupKept += keptInBlock[block];
                     groupSnow += snowInBlock[block];
+                    if (!redrawnBlock[block])
+                        group.Add(block);
                     int blockX = block % blockColumns;
                     int blockY = block / blockColumns;
                     for (int dy = -1; dy <= 1; dy++)
@@ -444,13 +493,35 @@ namespace GradualSeasons
             if (IsColourSwap(art, left, top, scratch, out visible))
                 return 0f;
 
-            // pair each pixel's colour in the game's version with its colour here, sorted so the pixels of each of the game's colours are together
+            return GetStructureShare(art.Pixels, art.Width, art.Vanilla, art.VanillaWidth, left, top, skipSnow: false, scratch, out visible);
+        }
+
+        /// <summary>Get how much of a 16x16 tile in one image doesn't follow a colour swap of the same tile in another: the share of its visible pixels whose colour isn't the most common one among the pixels that have the same colour in the other image (see <see cref="GetRedrawnShare"/>).</summary>
+        /// <param name="pixels">The image to score, row by row.</param>
+        /// <param name="width">Its width.</param>
+        /// <param name="reference">The image it's compared with, row by row.</param>
+        /// <param name="referenceWidth">Its width.</param>
+        /// <param name="left">The tile's left pixel.</param>
+        /// <param name="top">The tile's top pixel.</param>
+        /// <param name="skipSnow">Whether to leave out the pixels that look like snow or ice in either image (the game adds snow in winter, so it says nothing about whether a tile was drawn differently).</param>
+        /// <param name="scratch">Reusable buffers.</param>
+        /// <param name="visible">The number of pixels scored (those that show anything in either image).</param>
+        /// <remarks>The tile must lie inside both images.</remarks>
+        internal static float GetStructureShare(Color[] pixels, int width, Color[] reference, int referenceWidth, int left, int top, bool skipSnow, TileScratch scratch, out int visible)
+        {
+            // pair each pixel's colour in the reference with its colour here, sorted so the pixels of each reference colour are together
             ulong[] colours = scratch.Colours;
             int count = 0;
             for (int y = top; y < top + TileSize; y++)
             {
                 for (int x = left; x < left + TileSize; x++)
-                    colours[count++] = (ulong)art.Vanilla[y * art.VanillaWidth + x].PackedValue << 32 | art.Pixels[y * art.Width + x].PackedValue;
+                {
+                    Color before = reference[y * referenceWidth + x];
+                    Color now = pixels[y * width + x];
+                    if (skipSnow && (LooksLikeSnow(before) || LooksLikeSnow(now)))
+                        continue;
+                    colours[count++] = (ulong)before.PackedValue << 32 | now.PackedValue;
+                }
             }
             Array.Sort(colours, 0, count);
 
@@ -570,6 +641,97 @@ namespace GradualSeasons
                 witnessed = true;
             }
             return witnessed;
+        }
+
+        /// <summary>Get whether this season's art redrew a 16x16 tile in a way the other season's art doesn't follow, where the game draws it alike in both seasons (leaving out snow and ice).</summary>
+        /// <param name="current">This season's version.</param>
+        /// <param name="other">The other season's version.</param>
+        /// <param name="left">The tile's left pixel.</param>
+        /// <param name="top">The tile's top pixel.</param>
+        /// <param name="scratch">Reusable buffers.</param>
+        /// <remarks>
+        /// This finds a retexture for the current season only (like Elle's Town Buildings, which edits the tile sheets with the
+        /// <c>{{season}}</c> token) on top of another mod that changes the other season's tile sheet too, like the snowy winter
+        /// town of Elle's Seasonal Vanilla Buildings or another building retexture. The other season can't vouch for the redrawn
+        /// art then (see <see cref="IsRedrawnThisSeasonOnly"/>), since it's changed too; but its tile is still another drawing
+        /// (the game's building, or the other mod's), so mixing it in would show that building through this one in patches. A
+        /// mod that changes both seasons alike (an expansion's own art, or a recolour painted by hand) draws them about as
+        /// differently as the game does, so those still change gradually.
+        /// </remarks>
+        private static bool IsRedrawnUnlikeOtherSeason(SeasonArt current, SeasonArt other, int left, int top, TileScratch scratch)
+        {
+            if (!ContainsTile(current, left, top) || !ContainsTile(other, left, top))
+                return false;
+            if (IsColourSwap(current, left, top, scratch, out _) || !IsRedrawnBeyondSnow(current, left, top, scratch))
+                return false;
+
+            float gameDifference = GetDrawingDifference(current.Vanilla, current.VanillaWidth, other.Vanilla, other.VanillaWidth, left, top, scratch, out int gameVisible);
+            if (gameVisible < MinVisiblePixels)
+                gameDifference = 0f; // the game draws (nearly) nothing else here
+            float difference = GetDrawingDifference(current.Pixels, current.Width, other.Pixels, other.Width, left, top, scratch, out int visible);
+            return visible >= MinVisiblePixels && difference >= gameDifference + OtherDrawingMargin;
+        }
+
+        /// <summary>Keep a whole tile-sized area, counting what this season's art changed there that looks different in the other season (for the snow check in <see cref="Find"/>).</summary>
+        /// <param name="keep">Which pixels are kept, updated in place.</param>
+        /// <param name="current">This season's version.</param>
+        /// <param name="other">The other season's version.</param>
+        /// <param name="left">The area's left pixel.</param>
+        /// <param name="top">The area's top pixel.</param>
+        /// <param name="bottom">The pixel row just below the area (inside both images).</param>
+        /// <param name="right">The pixel column just right of the area (inside both images).</param>
+        /// <param name="counted">The number of pixels this season's art changed that look different in the other season.</param>
+        /// <param name="snowy">How many of those are snow or ice the other season doesn't have.</param>
+        private static void KeepWholeTile(bool[] keep, SeasonArt current, SeasonArt other, int left, int top, int bottom, int right, out int counted, out int snowy)
+        {
+            counted = 0;
+            snowy = 0;
+            for (int y = top; y < bottom; y++)
+            {
+                for (int x = left; x < right; x++)
+                {
+                    int index = y * current.Width + x;
+                    keep[index] = true;
+
+                    Color now = current.Pixels[index];
+                    Color then = other.Pixels[y * other.Width + x];
+                    if (SeasonTileLayer.LooksSame(now, then) || !current.IsChanged(x, y))
+                        continue;
+                    counted++;
+                    if (LooksWintry(now) && !LooksWintry(then))
+                        snowy++;
+                }
+            }
+        }
+
+        /// <summary>Get whether this season's art redrew a 16x16 tile beyond its snow and ice (like a retextured building, rather than snow added to the game's own roof).</summary>
+        /// <param name="current">This season's version.</param>
+        /// <param name="left">The tile's left pixel.</param>
+        /// <param name="top">The tile's top pixel.</param>
+        /// <param name="scratch">Reusable buffers.</param>
+        /// <param name="minVisible">The fewest pixels showing anything (apart from snow and ice) for the score to count.</param>
+        /// <remarks>The tile must lie inside the image and the game's own version of it.</remarks>
+        private static bool IsRedrawnBeyondSnow(SeasonArt current, int left, int top, TileScratch scratch, int minVisible = MinVisiblePixels)
+        {
+            return GetStructureShare(current.Pixels, current.Width, current.Vanilla, current.VanillaWidth, left, top, skipSnow: true, scratch, out int visible) >= RedrawnShare
+                && visible >= minVisible;
+        }
+
+        /// <summary>Get how differently two images draw a 16x16 tile, leaving out snow and ice: the higher of how much each doesn't follow a colour swap of the other (see <see cref="GetStructureShare"/>), so a recolour scores 0 but a simpler or more detailed drawing doesn't.</summary>
+        /// <param name="first">The first image, row by row.</param>
+        /// <param name="firstWidth">Its width.</param>
+        /// <param name="second">The second image, row by row.</param>
+        /// <param name="secondWidth">Its width.</param>
+        /// <param name="left">The tile's left pixel.</param>
+        /// <param name="top">The tile's top pixel.</param>
+        /// <param name="scratch">Reusable buffers.</param>
+        /// <param name="visible">The number of pixels scored.</param>
+        /// <remarks>The tile must lie inside both images.</remarks>
+        private static float GetDrawingDifference(Color[] first, int firstWidth, Color[] second, int secondWidth, int left, int top, TileScratch scratch, out int visible)
+        {
+            float one = GetStructureShare(first, firstWidth, second, secondWidth, left, top, skipSnow: true, scratch, out visible);
+            float two = GetStructureShare(second, secondWidth, first, firstWidth, left, top, skipSnow: true, scratch, out _);
+            return Math.Max(one, two);
         }
 
         /// <summary>Get whether a whole 16x16 tile lies inside an image and the game's own version of it.</summary>
@@ -694,6 +856,24 @@ namespace GradualSeasons
             }
         }
 
+        /// <summary>Get whether a pixel looks like snow or ice, or the bright blues the game draws along the edges and shadows of its snow (like the light blue outline of a snowy roof), which <see cref="LooksWintry"/> leaves out because they're too colourful.</summary>
+        /// <param name="color">The pixel colour (premultiplied).</param>
+        /// <remarks>This is for telling whether a tile was drawn differently apart from its snow: a snowy roof drawn with more or less of those blues is still the same roof.</remarks>
+        internal static bool LooksLikeSnow(Color color)
+        {
+            if (LooksWintry(color))
+                return true;
+            if (color.A < 128)
+                return false;
+
+            float scale = 255f / color.A; // undo premultiplied alpha
+            float r = Math.Min(255f, color.R * scale);
+            float g = Math.Min(255f, color.G * scale);
+            float b = Math.Min(255f, color.B * scale);
+            float light = (0.299f * r + 0.587f * g + 0.114f * b) / 255f;
+            return b >= 220f && g > r && b > g && light >= 0.55f;
+        }
+
         /// <summary>Get whether a pixel looks like snow or ice (white, pale grey or pale blue).</summary>
         /// <param name="color">The pixel colour (premultiplied).</param>
         internal static bool LooksWintry(Color color)
@@ -742,6 +922,46 @@ namespace GradualSeasons
             share = solid > 0 ? kept / (float)solid : 0f;
             this.TileShares[key] = share;
             return share;
+        }
+
+        /// <summary>Get whether a tile's kept pixels are mostly snow or ice over what's water in the other season, like the frozen water of a fountain another mod adds to the winter tile sheet.</summary>
+        /// <param name="x">The tile's left pixel in the image.</param>
+        /// <param name="y">The tile's top pixel in the image.</param>
+        /// <param name="current">This season's image pixels.</param>
+        /// <param name="other">The other season's image pixels (the same size).</param>
+        /// <remarks>
+        /// A tile like that is kept whole when it's redrawn for this season only, and can stay kept along with other art next to it
+        /// in the tile sheet (like a town retexture's buildings beside the fountain), which would leave square blocks of ice on the
+        /// water during the thaw. The map layer decides where this applies (the water's own moving tiles), since the game's blue
+        /// roofs look like water too.
+        /// </remarks>
+        public bool IsIceOverWater(int x, int y, Color[] current, Color[] other)
+        {
+            if (x < 0 || y < 0 || x + TileSize > this.Width || y + TileSize > this.Height || current.Length < this.Keep.Length || other.Length < this.Keep.Length)
+                return false;
+
+            int key = y * this.Width + x;
+            if (this.IceTiles.TryGetValue(key, out bool ice))
+                return ice;
+
+            int kept = 0;
+            int onWater = 0;
+            for (int row = 0; row < TileSize; row++)
+            {
+                for (int column = 0; column < TileSize; column++)
+                {
+                    int index = (y + row) * this.Width + x + column;
+                    if (!this.Keep[index] || (current[index].A == 0 && other[index].A == 0))
+                        continue;
+                    kept++;
+                    if (LooksLikeSnow(current[index]) && SeasonTileLayer.IsWaterColor(other[index]))
+                        onWater++;
+                }
+            }
+
+            ice = kept >= MinVisiblePixels && onWater >= kept * IceOverWaterShare;
+            this.IceTiles[key] = ice;
+            return ice;
         }
 
 

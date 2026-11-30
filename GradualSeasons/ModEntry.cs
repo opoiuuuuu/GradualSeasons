@@ -5,6 +5,7 @@ using System.Text;
 using Microsoft.Xna.Framework.Graphics;
 using StardewModdingAPI;
 using StardewModdingAPI.Events;
+using StardewModdingAPI.Utilities;
 using StardewValley;
 using StardewValley.Locations;
 using StardewValley.Mods;
@@ -20,6 +21,9 @@ namespace GradualSeasons
         *********/
         /// <summary>The unique ID of Generic Mod Config Menu.</summary>
         private const string GenericModConfigMenuId = "spacechase0.GenericModConfigMenu";
+
+        /// <summary>The unique ID of Dynamic Shader, whose 3D Perspective can't show the changes on things standing on the map (see <see cref="ModConfig.EnableMapBuildingsAndTrees"/>).</summary>
+        private const string DynamicShaderId = "Nook.DynamicShader";
 
         /// <summary>The mod settings.</summary>
         private ModConfig Config = new();
@@ -38,6 +42,15 @@ namespace GradualSeasons
 
         /// <summary>Leaves footprints in the snow.</summary>
         private readonly FootprintLayer Footprints = new();
+
+        /// <summary>The paths worn into the snow where people and animals keep walking.</summary>
+        private readonly SnowPaths Paths = new();
+
+        /// <summary>The key the snow paths are saved under in the save file.</summary>
+        private const string SnowPathsKey = "snow-paths";
+
+        /// <summary>The place each split-screen player is in (see <see cref="IsInPlaceOfEarlierScreen"/>).</summary>
+        private readonly PerScreen<GameLocation?> ScreenPlaces = new();
 
         /// <summary>Whether a footprint error was already logged today.</summary>
         private bool LoggedFootprintError;
@@ -102,6 +115,9 @@ namespace GradualSeasons
             helper.Events.GameLoop.GameLaunched += this.OnGameLaunched;
             helper.Events.GameLoop.SaveLoaded += this.OnSaveLoaded;
             helper.Events.GameLoop.DayStarted += this.OnDayStarted;
+            helper.Events.GameLoop.Saving += this.OnSaving;
+            helper.Events.World.TerrainFeatureListChanged += this.OnTerrainFeatureListChanged;
+            helper.Events.World.BuildingListChanged += this.OnBuildingListChanged;
             helper.Events.GameLoop.OneSecondUpdateTicked += this.OnOneSecondUpdateTicked;
             helper.Events.GameLoop.UpdateTicked += this.OnUpdateTicked;
             helper.Events.GameLoop.ReturnedToTitle += this.OnReturnedToTitle;
@@ -137,6 +153,10 @@ namespace GradualSeasons
             SeasonCalendar.Init(this.Helper.ModRegistry);
             if (SeasonCalendar.MonthsPerSeason > 1)
                 this.Monitor.Log($"Seasons of Stardew is installed, so each season lasts {SeasonCalendar.MonthsPerSeason} months: the next season creeps in at the end of the last month, and snow days are only added in winter (that mod clears snow at other times).", LogLevel.Info);
+
+            // a 3D view that can't show the changes on things standing on the map
+            if (this.Helper.ModRegistry.IsLoaded(DynamicShaderId) && this.Config.EnableMapBuildingsAndTrees)
+                this.Monitor.Log("Dynamic Shader is installed. Its 3D Perspective redraws buildings, cliffs and map trees in 3D and can't show Gradual Seasons' gradual changes on them. If you use 3D Perspective, turn off \"Buildings, cliffs and map trees\" (EnableMapBuildingsAndTrees) so only the ground changes gradually and those switch on day 1 like in the plain game. With 3D Perspective off, everything works together.", LogLevel.Info);
 
             try
             {
@@ -177,6 +197,34 @@ namespace GradualSeasons
             {
                 this.Monitor.Log($"Error while loading the save. Technical details:\n{ex}", LogLevel.Error);
             }
+
+            // the paths worn into the snow on earlier days (only the main player has the save's own data; split-screen players share the first screen's paths)
+            try
+            {
+                if (Context.ScreenId == 0)
+                    this.Paths.FromData(Context.IsMainPlayer ? this.Helper.Data.ReadSaveData<SnowPathData>(SnowPathsKey) : null);
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"Couldn't load the paths worn into the snow, so they start over. Technical details:\n{ex}", LogLevel.Warn);
+            }
+        }
+
+        /// <inheritdoc cref="IGameLoopEvents.Saving"/>
+        private void OnSaving(object? sender, SavingEventArgs e)
+        {
+            try
+            {
+                if (Context.IsMainPlayer)
+                {
+                    SnowPathData data = this.Paths.ToData();
+                    this.Helper.Data.WriteSaveData(SnowPathsKey, data.Places.Count > 0 ? data : null);
+                }
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"Couldn't save the paths worn into the snow. Technical details:\n{ex}", LogLevel.Warn);
+            }
         }
 
         /// <inheritdoc cref="IGameLoopEvents.DayStarted"/>
@@ -188,6 +236,8 @@ namespace GradualSeasons
                 this.LoggedGroundError = false;
                 this.LoggedFootprintError = false;
                 this.Footprints.ResetAll(); // (the night's snow and thaw cover yesterday's prints)
+                if (Context.ScreenId == 0)
+                    this.Paths.StartDay(freshSnow: Game1.isSnowing); // (paths fade overnight, a lot under fresh snow; once, not once per split-screen player)
                 this.Tiles.ResetErrorLog();
                 this.RefreshDates(force: true);
                 this.Nudger.OnDayStarted(this.Config);
@@ -221,18 +271,24 @@ namespace GradualSeasons
         /// <inheritdoc cref="IGameLoopEvents.UpdateTicked"/>
         private void OnUpdateTicked(object? sender, UpdateTickedEventArgs e)
         {
-            if (!this.Config.EnableFootprints || !Context.IsWorldReady)
+            if ((!this.Config.EnableFootprints && !this.Config.EnableSnowPaths) || !Context.IsWorldReady)
                 return;
 
             try
             {
-                // characters leave footprints where the ground looks snowy (with the map's seasonal change on top)
+                // falling snow slowly fills in the paths
+                if (this.Config.EnableSnowPaths)
+                    this.Paths.Update(place => VanillaWeather.For(place).Snowing);
+
+                // characters leave footprints where the ground looks snowy (with the map's seasonal change on top), and wear paths
                 GameLocation? location = Game1.currentLocation;
+                this.ScreenPlaces.Value = location;
                 if (location is null || this.GetDrawBlocker(location, inMapScreenshots: true, weatherEffect: true) != null)
                     return;
 
                 SeasonTileTarget target = this.GetTileTarget(location, this.Config.EnableMapChanges || this.PreviewActive);
-                this.Footprints.Update(location, (x, y) => this.Tiles.IsSnowyGround(location, target, x, y));
+                bool wearPaths = this.Config.EnableSnowPaths && !this.IsInPlaceOfEarlierScreen(location); // (so two split-screen players in one place don't wear it twice)
+                this.Footprints.Update(location, (x, y) => this.Tiles.IsSnowyGround(location, target, x, y), this.Config.EnableFootprints, wearPaths ? this.Paths : null);
             }
             catch (Exception ex)
             {
@@ -244,12 +300,112 @@ namespace GradualSeasons
             }
         }
 
+        /// <summary>Get the colour of the ground at a spot if it's open snow a path can be worn into: snow on the map (see <see cref="SeasonTileLayer.TryGetSnowyGround"/>), not a floor or tilled soil the player made, and not where a building is drawn.</summary>
+        /// <param name="location">The location.</param>
+        /// <param name="target">What the map shows.</param>
+        /// <param name="buildingAreas">The tiles each building in the location is drawn over (see <see cref="GetBuildingAreas"/>).</param>
+        /// <param name="pixelX">The X position, in game pixels.</param>
+        /// <param name="pixelY">The Y position, in game pixels.</param>
+        /// <param name="snow">The snow's colour there, if it's open snow.</param>
+        /// <remarks>The game draws floors and some buildings' ground art (like a foundation) before the paths, so the paths leave those tiles alone instead of covering them.</remarks>
+        private bool TryGetOpenSnow(GameLocation location, in SeasonTileTarget target, List<Microsoft.Xna.Framework.Rectangle> buildingAreas, int pixelX, int pixelY, out Microsoft.Xna.Framework.Color snow)
+        {
+            snow = default;
+            int tileX = (int)MathF.Floor(pixelX / 16f);
+            int tileY = (int)MathF.Floor(pixelY / 16f);
+            if (location.terrainFeatures.TryGetValue(new Microsoft.Xna.Framework.Vector2(tileX, tileY), out TerrainFeature? feature) && feature is Flooring or HoeDirt)
+                return false;
+            foreach (Microsoft.Xna.Framework.Rectangle area in buildingAreas)
+            {
+                if (area.Contains(tileX, tileY))
+                    return false;
+            }
+            return this.Tiles.TryGetSnowyGround(location, target, pixelX, pixelY, out snow);
+        }
+
+        /// <summary>Get the tiles each building in a location is drawn over, the same area the game uses to decide which buildings' ground art to draw.</summary>
+        /// <param name="location">The location.</param>
+        private static List<Microsoft.Xna.Framework.Rectangle> GetBuildingAreas(GameLocation location)
+        {
+            List<Microsoft.Xna.Framework.Rectangle> areas = new();
+            foreach (StardewValley.Buildings.Building building in location.buildings)
+                areas.Add(GetBuildingArea(building));
+            return areas;
+        }
+
+        /// <summary>Get the tiles a building is drawn over (see <see cref="GetBuildingAreas"/>).</summary>
+        /// <param name="building">The building.</param>
+        private static Microsoft.Xna.Framework.Rectangle GetBuildingArea(StardewValley.Buildings.Building building)
+        {
+            int radius = building.GetAdditionalTilePropertyRadius();
+            Microsoft.Xna.Framework.Rectangle source = building.getSourceRect();
+            int bottom = building.tileY.Value + building.tilesHigh.Value + radius;
+            int top = bottom - (int)Math.Ceiling(source.Height * 4f / 64f) - radius;
+            return new Microsoft.Xna.Framework.Rectangle(building.tileX.Value - radius, top, building.tilesWide.Value + radius * 2, Math.Max(1, bottom - top));
+        }
+
+        /// <inheritdoc cref="IWorldEvents.TerrainFeatureListChanged"/>
+        private void OnTerrainFeatureListChanged(object? sender, TerrainFeatureListChangedEventArgs e)
+        {
+            // a floor or tilled soil added or removed: the paths leave those alone, so redraw them there
+            try
+            {
+                foreach (KeyValuePair<Microsoft.Xna.Framework.Vector2, TerrainFeature> pair in e.Added)
+                {
+                    if (pair.Value is Flooring or HoeDirt)
+                        this.Paths.MarkTilesChanged(e.Location, new Microsoft.Xna.Framework.Rectangle((int)pair.Key.X, (int)pair.Key.Y, 1, 1));
+                }
+                foreach (KeyValuePair<Microsoft.Xna.Framework.Vector2, TerrainFeature> pair in e.Removed)
+                {
+                    if (pair.Value is Flooring or HoeDirt)
+                        this.Paths.MarkTilesChanged(e.Location, new Microsoft.Xna.Framework.Rectangle((int)pair.Key.X, (int)pair.Key.Y, 1, 1));
+                }
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"Couldn't update the paths worn into the snow for a new floor or tilled soil. Technical details:\n{ex}", LogLevel.Trace);
+            }
+        }
+
+        /// <inheritdoc cref="IWorldEvents.BuildingListChanged"/>
+        private void OnBuildingListChanged(object? sender, BuildingListChangedEventArgs e)
+        {
+            // a building added or removed: the paths leave the tiles it's drawn over alone, so redraw them there
+            try
+            {
+                foreach (StardewValley.Buildings.Building building in e.Added)
+                    this.Paths.MarkTilesChanged(e.Location, GetBuildingArea(building));
+                foreach (StardewValley.Buildings.Building building in e.Removed)
+                    this.Paths.MarkTilesChanged(e.Location, GetBuildingArea(building));
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"Couldn't update the paths worn into the snow for a new building. Technical details:\n{ex}", LogLevel.Trace);
+            }
+        }
+
+        /// <summary>Get whether a split-screen player on an earlier screen is in the same place, so that screen already wears the paths there.</summary>
+        /// <param name="location">The current screen's location.</param>
+        private bool IsInPlaceOfEarlierScreen(GameLocation location)
+        {
+            if (Context.ScreenId == 0)
+                return false;
+            foreach (KeyValuePair<int, GameLocation?> screen in this.ScreenPlaces.GetActiveValues())
+            {
+                if (screen.Key < Context.ScreenId && ReferenceEquals(screen.Value, location))
+                    return true;
+            }
+            return false;
+        }
+
         /// <inheritdoc cref="IGameLoopEvents.ReturnedToTitle"/>
         private void OnReturnedToTitle(object? sender, ReturnedToTitleEventArgs e)
         {
             try
             {
                 this.Footprints.ResetAll();
+                if (Context.ScreenId == 0)
+                    this.Paths.Clear(); // (not when a split-screen player leaves)
                 this.PreviewActive = false;
                 this.LastDateKey = -1;
                 this.Today = default;
@@ -335,6 +491,31 @@ namespace GradualSeasons
                     return;
             }
 
+            // paths worn into the snow are part of the ground itself, so fallen leaves lie on top of them (solid pixels: only where
+            // the ground is snow, never on floors or tilled soil the player made)
+            try
+            {
+                GameLocation? location = Game1.currentLocation;
+                if (this.Config.EnableSnowPaths && location != null && this.GetDrawBlocker(location, inMapScreenshots: true, weatherEffect: true) is null)
+                {
+                    SeasonTileTarget target = this.GetTileTarget(location, this.Config.EnableMapChanges || this.PreviewActive);
+                    List<Microsoft.Xna.Framework.Rectangle>? buildingAreas = null; // (only worked out if part of the paths is redrawn this frame)
+                    this.Paths.Draw(e.SpriteBatch, location, (int x, int y, out Microsoft.Xna.Framework.Color snow) =>
+                    {
+                        buildingAreas ??= GetBuildingAreas(location);
+                        return this.TryGetOpenSnow(location, target, buildingAreas, x, y, out snow);
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!this.LoggedFootprintError)
+                {
+                    this.LoggedFootprintError = true;
+                    this.Monitor.Log($"Error while drawing the paths worn into the snow (repeats are hidden until tomorrow). Technical details:\n{ex}", LogLevel.Error);
+                }
+            }
+
             // leaves, petals and flowers go right after the game draws the ground, so they're under shadows, cliffs, buildings, crops and characters
             try
             {
@@ -360,7 +541,7 @@ namespace GradualSeasons
                 }
             }
 
-            // footprints in the snow, on the ground (and any fallen leaves), under everything standing on it
+            // footprints, on the ground (and any fallen leaves), under everything standing on it
             try
             {
                 GameLocation? location = Game1.currentLocation;
@@ -484,13 +665,14 @@ namespace GradualSeasons
                 report.AppendLine($"  Map:        {this.DescribeMapHere()}");
                 report.AppendLine($"  Ground:     {this.DescribeGroundHere()}");
                 report.AppendLine($"  Footprints: {(this.Config.EnableFootprints ? (Game1.currentLocation is GameLocation here ? $"on, {this.Footprints.CountPrints(here)} in the snow here" : "on") : "turned off in the config (EnableFootprints)")}");
+                report.AppendLine($"  Snow paths: {(this.Config.EnableSnowPaths ? (Game1.currentLocation is GameLocation there ? $"on, {this.Paths.CountPathCells(there)} worn cells here ({SnowPaths.CellSize}x{SnowPaths.CellSize} pixels each)" : "on") : "turned off in the config (EnableSnowPaths)")}");
                 report.AppendLine($"  Trees:      {(this.Config.EnableTreeAndBuildingChanges || this.Config.EnableRoofSnow ? this.Blender.Status : "turned off in the config")} (trees and roofs follow the real date, not gs_preview)");
                 report.AppendLine($"  Preview:    {(this.PreviewActive ? $"on, showing {this.PreviewSeason} {this.PreviewDay} ({this.PreviewInfo.Describe()})" : "off")}");
                 report.Append(
                     $"  Config:     season changes spring-summer {OnOff(this.Config.EnableSpringToSummer)}, summer-fall {OnOff(this.Config.EnableSummerToFall)}, fall-winter {OnOff(this.Config.EnableFallToWinter)}, winter-spring {OnOff(this.Config.EnableWinterToSpring)}, "
-                    + $"weather changes {OnOff(this.Config.EnableWeatherChanges)} (late-fall snow {OnOff(this.Config.WeatherSnowInLateFall)}, thaw and cold snaps {OnOff(this.Config.WeatherThawAndColdSnaps)}, storms {OnOff(this.Config.WeatherStorms)}), particles {OnOff(this.Config.EnableParticles)} (snow {OnOff(this.Config.EnableFallingSnow)}, leaves {OnOff(this.Config.EnableFallingLeaves)}, petals {OnOff(this.Config.EnableFallingPetals)}), "
-                    + $"map changes {OnOff(this.Config.EnableMapChanges)} (water {OnOff(this.Config.EnableWaterChanges)}, trees and small things bit by bit {OnOff(this.Config.ChangeObjectsBitByBit)}, fallen leaves {OnOff(this.Config.EnableFallenLeaves)}, summer flowers {OnOff(this.Config.EnableSummerFlowers)}, the farm {OnOff(this.Config.EnableFarmChanges)}, skipped places '{this.Config.SkipLocations}'), "
-                    + $"less snowy winter {OnOff(this.Config.LessSnowyWinter)} (snow cover {Fmt.Percent(this.Config.WinterSnowCover)}, bare ground {this.Config.BareGround}, light snow on it {OnOff(this.Config.SnowDusting)}), footprints {OnOff(this.Config.EnableFootprints)}, "
+                    + $"weather changes {OnOff(this.Config.EnableWeatherChanges)} (late-fall snow {OnOff(this.Config.WeatherSnowInLateFall)}, thaw and cold snaps {OnOff(this.Config.WeatherThawAndColdSnaps)}, snowfall in early spring {OnOff(this.Config.EnableSpringSnowfall)}, storms {OnOff(this.Config.WeatherStorms)}), particles {OnOff(this.Config.EnableParticles)} (snow {OnOff(this.Config.EnableFallingSnow)}, leaves {OnOff(this.Config.EnableFallingLeaves)}, petals {OnOff(this.Config.EnableFallingPetals)}), "
+                    + $"map changes {OnOff(this.Config.EnableMapChanges)} (water {OnOff(this.Config.EnableWaterChanges)}, buildings, cliffs and map trees {OnOff(this.Config.EnableMapBuildingsAndTrees)}, trees and small things bit by bit {OnOff(this.Config.ChangeObjectsBitByBit)}, fallen leaves {OnOff(this.Config.EnableFallenLeaves)}, summer flowers {OnOff(this.Config.EnableSummerFlowers)}, the farm {OnOff(this.Config.EnableFarmChanges)}, skipped places '{this.Config.SkipLocations}'), "
+                    + $"less snowy winter {OnOff(this.Config.LessSnowyWinter)} (snow cover {Fmt.Percent(this.Config.WinterSnowCover)}, bare ground {this.Config.BareGround}, light snow on it {OnOff(this.Config.SnowDusting)}), footprints {OnOff(this.Config.EnableFootprints)}, snow paths {OnOff(this.Config.EnableSnowPaths)}, "
                     + $"trees and buildings {OnOff(this.Config.EnableTreeAndBuildingChanges)}, roof snow {OnOff(this.Config.EnableRoofSnow)}, "
                     + $"ramp {this.Config.RampDays} days, linger {this.Config.LingerDays} days (by change: {DescribeDays(this.Config.RampDaysByChange)} / {DescribeDays(this.Config.LingerDaysByChange)}), strength {Fmt.Num(this.Config.Strength)}, hide key '{this.Config.HideChangesKey}', "
                     + $"max {this.Config.MaxParticles} particles, during festivals {OnOff(this.Config.ShowDuringFestivals)}, debug logging {OnOff(this.Config.DebugLogging)}"
@@ -651,6 +833,13 @@ namespace GradualSeasons
             );
             api.AddBoolOption(
                 mod,
+                getValue: () => this.Config.EnableSpringSnowfall,
+                setValue: value => this.Config.EnableSpringSnowfall = value,
+                name: () => "Snowfall in early spring",
+                tooltip: () => "Snow can still fall in the first days of spring: light flurries on dry days, and the odd cold snap turning rain into a snow day. Off: no snow falls in spring, while the last snow on the ground still melts away gradually."
+            );
+            api.AddBoolOption(
+                mod,
                 getValue: () => this.Config.WeatherStorms,
                 setValue: value => this.Config.WeatherStorms = value,
                 name: () => "Storms",
@@ -718,6 +907,13 @@ namespace GradualSeasons
                 setValue: value => this.Config.EnableWaterChanges = value,
                 name: () => "Change water colour",
                 tooltip: () => "Ponds, rivers and the sea slowly take on the next season's colour. Off: the water keeps this season's colour until the season changes (their banks still change with the ground). Needs 'Change the map'."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.EnableMapBuildingsAndTrees,
+                setValue: value => this.Config.EnableMapBuildingsAndTrees = value,
+                name: () => "Buildings, cliffs and map trees",
+                tooltip: () => "The things standing on the map change gradually too: the town's buildings and roofs, cliffs, fences, the big trees drawn on the map, signs and stalls. Off: only the ground changes gradually, and those switch on day 1 like in the plain game. Turn this off if you use a mod that redraws them in 3D, like Dynamic Shader's 3D Perspective, which can't show these changes. Needs 'Change the map'."
             );
             api.AddBoolOption(
                 mod,
@@ -801,6 +997,13 @@ namespace GradualSeasons
                 setValue: value => this.Config.EnableFootprints = value,
                 name: () => "Footprints in the snow",
                 tooltip: () => "You, other players, villagers, pets and farm animals leave footprints in the snow, which fade over a few hours (faster while it's snowing). They show wherever the ground looks snowy: all winter, and on the snow patches as the snow comes and goes."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.EnableSnowPaths,
+                setValue: value => this.Config.EnableSnowPaths = value,
+                name: () => "Worn paths in the snow",
+                tooltip: () => "The ways people and animals keep walking wear into trodden paths in the snow, in the light blue of the game's own snowy paths (with boot dents where they're busiest), which build up over the days, while places nobody walks keep their fresh snow. Paths fade a little each night and a lot after fresh snow."
             );
 
             api.AddSectionTitle(mod, () => "Trees and buildings");

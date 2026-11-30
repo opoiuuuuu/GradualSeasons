@@ -3,7 +3,7 @@
   <PropertyGroup>
     <AssemblyName>GradualSeasons</AssemblyName>
     <RootNamespace>GradualSeasons</RootNamespace>
-    <Version>1.2.0</Version>
+    <Version>1.2.2</Version>
     <TargetFramework>net6.0</TargetFramework>
     <LangVersion>10.0</LangVersion>
     <Nullable>enable</Nullable>

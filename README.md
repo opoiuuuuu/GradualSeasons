@@ -30,8 +30,12 @@ summer. In late winter the thaw shows spring grass through the snow, and the wea
 - **The weather follows (host only).** Rainy days near winter can turn into snow days, storms calm down as fall
   arrives, and the thaw brings rain. The forecast is changed the same way the vanilla Rain Totem does it, so the
   TV forecast stays right and multiplayer stays in sync.
-- **Nothing on disk changes.** Everything is drawn on top of the map or edited in memory through SMAPI's content
-  API. Turn an option off, or remove the mod, and everything goes back to normal. No Harmony, no reflection.
+- **Footprints and worn paths in the snow.** Everyone walking on snow leaves footprints that fade over a few hours,
+  and the ways people and animals keep walking wear into trodden paths in the light blue of the game's own snowy
+  paths, while places nobody walks keep their fresh snow.
+- **Nothing in your game files changes.** Everything is drawn on top of the map or edited in memory through SMAPI's
+  content API, and the only thing kept in your save is where paths are worn into the snow. Turn an option off, or
+  remove the mod, and everything goes back to normal. No Harmony, no reflection.
 
 ![Late winter: spring showing through the snow](docs/images/the-thaw.png)
 
@@ -43,11 +47,17 @@ summer. In late winter the thaw shows spring grass through the snow, and the wea
 - **Seasons of Stardew:** detected automatically. The next season only creeps in at the end of the third month.
 - **Recolours** that cover every season change gradually in their own colours.
 - **Retextures that only change the current season** (Content Patcher's `{{season}}` token, like a seasonal
-  special order board or **Way Back Pelican Town**): their art is kept exactly as it is until day 1 instead of
-  being painted over with the plain game's art, even with a recolour installed too. The ground around it still
-  changes gradually.
+  special order board, **Way Back Pelican Town** or **Elle's Town Buildings**): their art is kept exactly as it is
+  until day 1 instead of being painted over with the plain game's art, even with a recolour or another building
+  mod (like Elle's Seasonal Vanilla Buildings) installed too. The ground around it still changes gradually.
 - **Elle's Seasonal Vanilla Buildings** and SVE's winter snow on buildings melt and settle gradually like the
   game's own snow.
+- **Dynamic Shader:** works with its 3D Perspective turned off (F8 by default). To keep 3D Perspective on, turn off
+  `EnableMapBuildingsAndTrees`: the ground still changes gradually, and buildings, cliffs and map trees switch on
+  day 1 like in the base game. Its 3D view redraws those with its own camera and has no way yet for other mods to
+  place their drawings in it, so it can't show the gradual changes on them.
+- **SDV-Radiance:** works with all its effects. Its SheetUpscale option keeps a smoothed copy of every texture, so the
+  textures this mod keeps changing (the season patches, the worn paths) are render targets, which it draws as they are.
 - **Multiplayer:** every player who wants to see the effects needs the mod; only the host's copy changes the
   weather.
 
@@ -61,11 +71,13 @@ Edit `Mods/GradualSeasons/config.json` (created the first time you start the gam
 |---|---|---|
 | `EnableSpringToSummer`, `EnableSummerToFall`, `EnableFallToWinter`, `EnableWinterToSpring` | `true` | Blend that season change (off: it switches on day 1 like the base game). |
 | `EnableWeatherChanges` | `true` | Let transitions change tomorrow's forecast (host only). |
+| `EnableSpringSnowfall` | `true` | Snow can still fall in the first days of spring: light flurries on dry days, and cold snaps turning rain into a snow day (off: no snow falls in spring, while the last snow on the ground still melts gradually). |
 | `WeatherSnowInLateFall`, `WeatherThawAndColdSnaps`, `WeatherStorms` | `true` | Each kind of weather change (need `EnableWeatherChanges`). |
 | `EnableParticles` | `true` | Draw the snow, sleet, leaf and petal particles. |
 | `EnableFallingSnow`, `EnableFallingLeaves`, `EnableFallingPetals` | `true` | Each kind of falling particle (needs `EnableParticles`). |
 | `EnableMapChanges` | `true` | Turn the map into the next season gradually, plus fallen leaves, petals and flowers. |
 | `EnableWaterChanges`, `EnableFallenLeaves`, `EnableSummerFlowers` | `true` | Water colour changes, fallen leaves and petals, and summer flowers (need `EnableMapChanges`). |
+| `EnableMapBuildingsAndTrees` | `true` | The things standing on the map (the town's buildings and roofs, cliffs, fences, map trees, signs, stalls) change gradually too (off: only the ground does, and those switch on day 1; for Dynamic Shader's 3D Perspective). Needs `EnableMapChanges`. |
 | `ChangeObjectsBitByBit` | `true` | Trees and small things drawn on the map (bushes, market stalls, signs, rocks) change bit by bit in leaf-sized clumps, like the game's own trees, instead of a patch edge cutting through them (needs `EnableMapChanges`). |
 | `EnableFarmChanges` | `true` | The farm changes too. |
 | `SkipLocations` | `""` | Places to leave alone, as location names separated by commas. |
@@ -75,6 +87,7 @@ Edit `Mods/GradualSeasons/config.json` (created the first time you start the gam
 | `WinterSnowCover` | `0.7` | How much of the ground snow covers in a less snowy winter (0–1). |
 | `BareGround` | `DeadGrass` | How the bare ground looks in a less snowy winter: `DeadGrass`, `GreenGrass` or `Autumn`. |
 | `EnableFootprints` | `true` | Footprints in the snow (yours, other players', villagers', pets' and farm animals'), fading over a few hours. |
+| `EnableSnowPaths` | `true` | Worn paths in the snow where people and animals keep walking, building up over the days and fading a little each night (a lot under fresh snow). |
 | `SnowDusting` | `false` | The bare ground keeps a light dusting of snow instead of being fully bare. |
 | `RampDays` | `7` | Days at the end of each season when the next one creeps in (0–14). |
 | `LingerDays` | `3` | Days at the start of each season when the old one lingers (0–7). |
@@ -109,6 +122,7 @@ The code is in [`GradualSeasons/`](GradualSeasons). The main ideas:
 | `SeasonTileLayer.cs` | The map change. For every map tile it draws the other season's version of that tile, but only where a smooth noise pattern says that spot has turned. The pattern is computed per pixel across the whole map, so the patches have natural edges that don't follow the tile grid, and every map layer turns together. Trees and small things drawn on the map (whole pieces of tile sheet art placed as they are) change bit by bit in leaf-sized clumps instead, timed by where the patches are. |
 | `VanillaArt.cs` | Reads the game's own images straight from its Content folder and compares them with the images the game is actually using, to find art that another mod changed for the current season only. That art is kept until day 1 instead of being painted over (see below). |
 | `GroundLayer.cs` | Fallen leaves, fallen petals and summer wildflowers. |
+| `SnowPaths.cs` | Worn paths in the snow: every footprint wears down a grid of 4-pixel cells a little, which fades each night (a lot after fresh snow) and is saved with the game. Worn snow is drawn a whole shade or two darker along the game's own snow colours (white snow turns the light cyan of its snowy paths), with a scattered-pixel edge, only where the ground is snow (not on floors, tilled soil or where a building is drawn). They're drawn right on the ground, under fallen leaves and footprints. |
 | `FootprintLayer.cs` | Footprints in the snow: follows everyone walking in the current place, drops a print every few steps where the ground looks snowy (the same patches as the map change), and fades them. |
 | `TextureBlender.cs` | Blends tree and building textures toward the next season in leaf-sized clumps (in memory, through SMAPI's content API). |
 | `RoofSnow.cs` | Snow on farm building roofs, using the game's paint masks to find exactly which pixels are roof. |
@@ -116,7 +130,7 @@ The code is in [`GradualSeasons/`](GradualSeasons). The main ideas:
 | `IGenericModConfigMenuApi.cs` | The optional Generic Mod Config Menu API. |
 
 **Keeping other mods' art intact.** Some mods only change the current season's tile sheets. When the mod blends
-in the next season's sheet, that sheet doesn't have their art yet. `VanillaArt.cs` finds that art in three steps:
+in the next season's sheet, that sheet doesn't have their art yet. `VanillaArt.cs` finds that art in four steps:
 
 1. **Pixels a mod changed this season but not in the other season.** Each season's sheet is compared with the
    game's own copy.
@@ -125,11 +139,17 @@ in the next season's sheet, that sheet doesn't have their art yet. `VanillaArt.c
    still "a colour swap of the game's tile". This works even when a recolour has changed every season's sheet. A
    tile only counts if no other season's version of it is redrawn too, so a recolour painted by hand (with its
    own shading in every season) isn't mistaken for one.
-3. **Holes.** Tiles closed in by kept tiles (like a flat snowy part of a redrawn roof) are kept too, so the game's
+3. **Tiles drawn unlike the other season.** When another mod changes the other season's sheet too (like Elle's
+   Town Buildings, which only changes the current season, with Elle's Seasonal Vanilla Buildings' snowy winter
+   town), the other season can't vouch for redrawn art. So a redrawn tile is also kept when the other season's
+   version of it is a different drawing (by more than the game's own two versions differ, leaving out snow and
+   ice), and the redrawn tiles next to a kept one join it, like a roof edge that's all snow in the other season.
+4. **Holes.** Tiles closed in by kept tiles (like a flat snowy part of a redrawn roof) are kept too, so the game's
    own version of a building never shows through it.
 
 Snow and ice that mods add to the winter sheets for good (like Elle's frozen fountain) are recognised and still
-melt gradually.
+melt gradually; a redrawn building's own snow stays until day 1, since under it the other season has another
+drawing.
 
 ## Building from source
 

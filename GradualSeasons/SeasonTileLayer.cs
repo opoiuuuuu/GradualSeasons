@@ -71,9 +71,13 @@ namespace GradualSeasons
         /// <summary>Whether small things drawn on the map (trees, bushes, stalls, signs, rocks) change bit by bit all over in leaf-sized clumps (see <see cref="ModConfig.ChangeObjectsBitByBit"/>), instead of a patch edge cutting through them.</summary>
         public bool ObjectClumps { get; }
 
+        /// <summary>Whether the things standing on the map (on its Buildings, Front and AlwaysFront layers: buildings and roofs, cliffs, fences, map trees, signs, stalls) change too, rather than only the ground (see <see cref="ModConfig.EnableMapBuildingsAndTrees"/>).</summary>
+        public bool StandingChanges { get; }
+
         /// <summary>Construct an instance.</summary>
-        public SeasonTileTarget(Season overlaySeason, bool ramp, float nextShare, float pathBias, bool speckles, float bareShare = 0f, bool groundOnly = false, bool fromHighEnd = false, bool waterChanges = true, float dryGrass = 0f, bool greenGrass = false, bool dusting = false, bool objectClumps = false)
+        public SeasonTileTarget(Season overlaySeason, bool ramp, float nextShare, float pathBias, bool speckles, float bareShare = 0f, bool groundOnly = false, bool fromHighEnd = false, bool waterChanges = true, float dryGrass = 0f, bool greenGrass = false, bool dusting = false, bool objectClumps = false, bool standingChanges = true)
         {
+            this.StandingChanges = standingChanges;
             this.ObjectClumps = objectClumps && !groundOnly;
             this.DryGrass = dryGrass;
             this.GreenGrass = greenGrass && bareShare > 0f;
@@ -232,6 +236,12 @@ namespace GradualSeasons
         /// <summary>How thick snow lying on top of an object can be, in pixels, for it to count as part of the object rather than the ground behind it (see <see cref="SortObjectPixels"/>).</summary>
         private const int SnowCapDepth = 3;
 
+        /// <summary>How much of a map tile's art must not follow a colour swap between two of spring, summer and fall for the tile to count as drawn differently in them (see <see cref="IsDrawnDifferently"/>). A tree's leaves in each season are the same drawing in other colours.</summary>
+        private const float DrawnDifferentlyShare = 0.3f;
+
+        /// <summary>The share of a small object's tiles that must be drawn differently in spring, summer and fall for it to count as a different thing in each season, which switches as a whole on the first day of the season (see <see cref="ObjectGroup.SwapsWhole"/>). In tests the town's flower bed decoration and seasonal stall scored 71-100%, and trees at most 58% (flowers at their foot change, their leaves don't).</summary>
+        private const float SwapTileShare = 0.7f;
+
         /// <summary>The things drawn on each map over the ground, for the day and seasons they were found for (see <see cref="TryGetWholeObject"/>).</summary>
         private readonly ConditionalWeakTable<Map, MapObjects> MapObjectsByMap = new();
 
@@ -341,7 +351,7 @@ namespace GradualSeasons
                 // in the middle of winter only those patches show, as the game's own late-fall ground or spring grass (not roofs,
                 // trees or cliffs)
                 return bare > 0f && info.Season == Season.Winter
-                    ? new SeasonTileTarget(green ? Season.Spring : Season.Fall, ramp: false, nextShare: 1f, pathBias: 0f, speckles: false, bareShare: bare, groundOnly: true, dryGrass: green ? 0f : dryGrass, greenGrass: green, dusting: dusting)
+                    ? new SeasonTileTarget(green ? Season.Spring : Season.Fall, ramp: false, nextShare: 1f, pathBias: 0f, speckles: false, bareShare: bare, groundOnly: true, dryGrass: green ? 0f : dryGrass, greenGrass: green, dusting: dusting, standingChanges: config.EnableMapBuildingsAndTrees)
                     : SeasonTileTarget.None;
             }
 
@@ -391,7 +401,8 @@ namespace GradualSeasons
             // early winter, and in the thaw until spring reaches them)
             bool bareShowsOverWinter = bareShare > 0f && overlay != Season.Winter && info.Season == Season.Winter;
             return new SeasonTileTarget(overlay, ramp, nextShare, pathBias, speckles: overlay == Season.Winter, bareShare: bareShare, fromHighEnd: fromHighEnd, waterChanges: config.EnableWaterChanges,
-                dryGrass: bareShowsOverWinter ? dryGrass : 0f, greenGrass: green && bareShowsOverWinter, dusting: dusting && bareShowsOverWinter, objectClumps: config.ChangeObjectsBitByBit);
+                dryGrass: bareShowsOverWinter ? dryGrass : 0f, greenGrass: green && bareShowsOverWinter, dusting: dusting && bareShowsOverWinter, objectClumps: config.ChangeObjectsBitByBit,
+                standingChanges: config.EnableMapBuildingsAndTrees);
         }
 
         /// <summary>Get how far the autumn ground showing over the winter map has faded to dry winter grass: a quarter more on each of the first four days of winter, then all of it.</summary>
@@ -468,6 +479,10 @@ namespace GradualSeasons
             // other season yet) changes on day 1 as usual, so the two looks don't mix
             if (this.IsWaitingForDayOne(location, map, target))
                 return;
+
+            // start the atlas over if its pixels were lost (see CreateLiveTexture)
+            if (state.AtlasLostContent())
+                state.ResetAtlas();
 
             // make room for this frame's new tiles now: the atlas can't be cleared once tiles that use it are waiting to be drawn
             // (when zoomed far out, just clear it if it actually ran out of room last frame)
@@ -547,6 +562,19 @@ namespace GradualSeasons
         /// <remarks>This looks at the topmost ground layer with something at that spot: the game's tile there this season, or the other season's where the patches show it. Snow is the white and light blue of the game's own snow.</remarks>
         public bool IsSnowyGround(GameLocation location, in SeasonTileTarget target, int pixelX, int pixelY)
         {
+            return this.TryGetSnowyGround(location, target, pixelX, pixelY, out _);
+        }
+
+        /// <summary>Get the colour of the ground at a spot, if it looks like snow right now, with the map's seasonal change on top (for the paths worn into the snow, see <see cref="SnowPaths"/>).</summary>
+        /// <param name="location">The location.</param>
+        /// <param name="target">What the map shows (see <see cref="ComputeTarget"/>), or <see cref="SeasonTileTarget.None"/> for the plain map.</param>
+        /// <param name="pixelX">The X position in game pixels (16 per tile).</param>
+        /// <param name="pixelY">The Y position in game pixels.</param>
+        /// <param name="snow">The ground's colour there (premultiplied, as in the tile sheet), if it's snow.</param>
+        /// <remarks>See <see cref="IsSnowyGround"/>.</remarks>
+        public bool TryGetSnowyGround(GameLocation location, in SeasonTileTarget target, int pixelX, int pixelY, out Color snow)
+        {
+            snow = default;
             Map? map = location.Map;
             if (map is null)
                 return false;
@@ -594,7 +622,10 @@ namespace GradualSeasons
 
                 if (pixel.A < 128)
                     continue; // (nothing here on this layer: the one underneath shows)
-                return IsLightSnowPixel(pixel);
+                if (!IsLightSnowPixel(pixel))
+                    return false;
+                snow = pixel;
+                return true;
             }
             return false;
         }
@@ -657,9 +688,10 @@ namespace GradualSeasons
         /// <param name="objectShare">How much of the map has turned when the patches reach the middle of the object (see <see cref="ObjectClumpSpread"/>).</param>
         /// <param name="groundBareThreshold">The noise value from which a spot of the ground is one of the bare winter patches, or infinity for none. Where an object loses pixels as it changes, what shows through is the ground the way it looks there now, with or without its own change.</param>
         /// <param name="belowNow">What the layers underneath look like before they change (see <see cref="ComposeLayersBelow"/>), for the pixels an object loses where the ground under them hasn't changed yet, or <c>null</c> to always use <paramref name="below"/>.</param>
+        /// <param name="objectStays">Whether the small object is a different thing in each season (see <see cref="ObjectGroup.SwapsWhole"/>), so it keeps its look until the season changes (only the ground around it in its tiles follows the patches).</param>
         /// <returns>The number of pixels that visibly change.</returns>
         /// <remarks>Every map layer uses the same pattern at the same spot, so a cliff, bank or wall turns together with the ground around it.</remarks>
-        internal static int ComposeTile(Color[] source, int sourceWidth, int sourceX, int sourceY, Color[]? current, bool[]? keep, int orientation, int tileX, int tileY, uint seed, float threshold, bool ramp, float speckleRate, float[]? pathBias, bool[] mask, bool shadeEdges, Color[] output, out bool anyEdge, out int covered, Color[]? below = null, float bareThreshold = float.PositiveInfinity, bool bareShows = false, bool strictBare = false, bool fromHighEnd = false, bool[]? bareMask = null, float dryGrass = 0f, bool snowRim = false, Color[]? bareSource = null, bool dryGrassBareOnly = false, bool greenGrass = false, bool dusting = false, bool[]? objectMask = null, float objectShare = 0f, float groundBareThreshold = float.PositiveInfinity, Color[]? belowNow = null)
+        internal static int ComposeTile(Color[] source, int sourceWidth, int sourceX, int sourceY, Color[]? current, bool[]? keep, int orientation, int tileX, int tileY, uint seed, float threshold, bool ramp, float speckleRate, float[]? pathBias, bool[] mask, bool shadeEdges, Color[] output, out bool anyEdge, out int covered, Color[]? below = null, float bareThreshold = float.PositiveInfinity, bool bareShows = false, bool strictBare = false, bool fromHighEnd = false, bool[]? bareMask = null, float dryGrass = 0f, bool snowRim = false, Color[]? bareSource = null, bool dryGrassBareOnly = false, bool greenGrass = false, bool dusting = false, bool[]? objectMask = null, float objectShare = 0f, float groundBareThreshold = float.PositiveInfinity, Color[]? belowNow = null, bool objectStays = false)
         {
             // which pixels show the overlay (with a one-pixel border, so the patch edge can be shaded), and which of those only
             // because they're in a bare winter patch; and for a small object, whether the ground under each pixel shows it
@@ -712,6 +744,12 @@ namespace GradualSeasons
                     {
                         int pixelX = tileX * TileSize + column;
                         int pixelY = tileY * TileSize + row;
+                        if (objectStays)
+                        {
+                            objectShows[row * TileSize + column] = false; // (a different thing each season switches on day 1)
+                            objectBareOnly[row * TileSize + column] = false;
+                            continue;
+                        }
                         float rank = TextureBlender.GetPixelRank(seed ^ ObjectClumpSeed, pixelX, pixelY);
                         float value = FieldQuantiles.Get(Math.Clamp(objectShare + (rank - 0.5f) * ObjectClumpSpread, 0f, 1f));
                         bool turned = fromHighEnd ? value >= threshold : value < threshold;
@@ -1231,9 +1269,11 @@ namespace GradualSeasons
         /// <param name="overlaySeason">The season shown on top of the current map.</param>
         /// <param name="centreX">The X pixel position of the object's middle (16 pixels per tile).</param>
         /// <param name="centreY">The Y pixel position of the object's middle.</param>
-        private bool TryGetWholeObject(GameLocation location, Layer layer, int x, int y, Season overlaySeason, out int centreX, out int centreY)
+        /// <param name="swapsWhole">Whether it's a different thing in each season, which switches on the first day of the season (see <see cref="ObjectGroup.SwapsWhole"/>).</param>
+        private bool TryGetWholeObject(GameLocation location, Layer layer, int x, int y, Season overlaySeason, out int centreX, out int centreY, out bool swapsWhole)
         {
             centreX = centreY = 0;
+            swapsWhole = false;
             Map? map = location.Map;
             if (map is null)
                 return false;
@@ -1255,6 +1295,7 @@ namespace GradualSeasons
             ObjectGroup found = objects.Objects[index - 1];
             centreX = found.CentreX;
             centreY = found.CentreY;
+            swapsWhole = found.SwapsWhole;
             return true;
         }
 
@@ -1307,8 +1348,8 @@ namespace GradualSeasons
                     for (int x = 0; x < layerWidth; x++)
                     {
                         Tile? tile = layer.Tiles[x, y];
-                        if (tile?.TileSheet is null || tile is AnimatedTile || !TryGetOrientation(tile, out int orientation) || orientation != 0 || this.IsGroundTile(location, tile) || !this.ShowsAnything(tile))
-                            continue;
+                        if (tile?.TileSheet is null || tile is AnimatedTile || !TryGetOrientation(tile, out int orientation) || orientation != 0 || this.IsGroundTile(location, tile) || (!this.ShowsAnything(tile) && !this.ShowsAnything(tile, overlaySeason)))
+                            continue; // (a tile that's empty in one season but not the other, like the top of a winter tree, is part of the piece)
                         int node = slot * area + y * width + x;
                         tiles[node] = tile;
                         bounds[node] = tile.TileSheet.GetTileImageBounds(tile.TileIndex);
@@ -1378,7 +1419,7 @@ namespace GradualSeasons
                     onWater |= IsWater(location, x, y);
                     allByWater &= IsWater(location, x - 1, y) || IsWater(location, x + 1, y) || IsWater(location, x, y - 1) || IsWater(location, x, y + 1);
                 }
-                whole[root] = !onWater && !allByWater && this.IsWholePiece(tiles[root]!.TileSheet, members, bounds, overlaySeason);
+                whole[root] = !onWater && !allByWater && this.IsWholePiece(tiles[root]!.TileSheet, members, bounds, overlaySeason, layers, area, width, height);
             }
 
             // whole pieces whose art runs into each other on the map are one object (like two trees side by side); a small piece
@@ -1554,7 +1595,44 @@ namespace GradualSeasons
                 }
             }
 
-            this.Monitor.Log($"Found {alone + beside} small things drawn on the map in {location.NameOrUniqueName} that change on their own, bit by bit ({alone} standing on their own, {beside} next to something else).", LogLevel.Trace);
+            // a small object that's a different thing in each season (like the flower bed decoration in town) switches as a whole on
+            // the first day of the season, like the game's own: two different things mixed bit by bit look broken (and the part the
+            // new one doesn't cover can't be cleared away on the Front layers without painting over people behind it), while a
+            // tree's leaves can fall and grow bit by bit
+            int swapped = 0;
+            if (objects.Objects.Count > 0)
+            {
+                int[] counted = new int[objects.Objects.Count];
+                int[] differ = new int[objects.Objects.Count];
+                KeptPixels.TileScratch scratch = new();
+                foreach ((Layer layer, int[] cells) in objects.Cells)
+                {
+                    for (int cell = 0; cell < cells.Length; cell++)
+                    {
+                        int index = cells[cell];
+                        int x = cell % width;
+                        int y = cell / width;
+                        if (index <= 0 || x >= layer.LayerWidth || y >= layer.LayerHeight || layer.Tiles[x, y] is not Tile tile)
+                            continue;
+                        bool? different = this.IsDrawnDifferently(tile, season, scratch);
+                        if (different is null)
+                            continue;
+                        counted[index - 1]++;
+                        if (different.Value)
+                            differ[index - 1]++;
+                    }
+                }
+                for (int i = 0; i < counted.Length; i++)
+                {
+                    if (counted[i] > 0 && differ[i] >= counted[i] * SwapTileShare)
+                    {
+                        objects.Objects[i] = objects.Objects[i].SwappedWhole();
+                        swapped++;
+                    }
+                }
+            }
+
+            this.Monitor.Log($"Found {alone + beside} small things drawn on the map in {location.NameOrUniqueName} that change on their own, bit by bit ({alone} standing on their own, {beside} next to something else; {swapped} are a different thing each season, which switch on day 1).", LogLevel.Trace);
             return objects;
 
             static bool HasTile(Tile?[] tiles, int layerCount, int area, int cell)
@@ -1630,11 +1708,40 @@ namespace GradualSeasons
         /// <param name="members">The piece's tiles (see <see cref="FindObjects"/>).</param>
         /// <param name="bounds">Each tile's area in the tile sheet image.</param>
         /// <param name="overlaySeason">The season shown on top of the current map.</param>
-        private bool IsWholePiece(TileSheet sheet, List<int> members, xTile.Dimensions.Rectangle[] bounds, Season overlaySeason)
+        /// <param name="layers">The map layers drawn over the ground (the members' layer slots index this list).</param>
+        /// <param name="area">The number of tiles in a map layer.</param>
+        /// <param name="width">The map width in tiles.</param>
+        /// <param name="height">The map height in tiles.</param>
+        /// <remarks>A piece the map draws nothing around (over the ground, on any side) stands on its own, so it's whole whatever its art does in the tile sheet: like the flower bed decoration in town, whose autumn hay bales carry on in the tile sheet but not on the map, so it changes as a whole instead of its winter tree arriving half at a time. A piece with art next to it (like the end of a fence, or a cliff) is still checked, so it keeps changing in patches with the rest.</remarks>
+        private bool IsWholePiece(TileSheet sheet, List<int> members, xTile.Dimensions.Rectangle[] bounds, Season overlaySeason, List<Layer> layers, int area, int width, int height)
         {
             HashSet<(int X, int Y)> footprint = new();
+            HashSet<int> cells = new();
             foreach (int node in members)
+            {
                 footprint.Add((bounds[node].X, bounds[node].Y));
+                cells.Add(node % area);
+            }
+
+            // a piece standing on its own on the map
+            bool alone = true;
+            foreach (int cell in cells)
+            {
+                int x = cell % width;
+                int y = cell / width;
+                for (int side = 0; side < 4 && alone; side++)
+                {
+                    (int dx, int dy) = side switch { 0 => (1, 0), 1 => (-1, 0), 2 => (0, 1), _ => (0, -1) };
+                    int nx = x + dx;
+                    int ny = y + dy;
+                    if (nx >= 0 && ny >= 0 && nx < width && ny < height && !cells.Contains(ny * width + nx) && DrawsOverGroundAt(layers, nx, ny, width, height))
+                        alone = false;
+                }
+                if (!alone)
+                    break;
+            }
+            if (alone)
+                return true;
 
             SheetData? now = string.IsNullOrEmpty(sheet.ImageSource) ? null : this.LoadSheet(sheet.ImageSource);
             SheetData? other = now != null && this.TryGetOtherSheet(sheet.ImageSource, overlaySeason, out _, out SheetData? found) ? found : null;
@@ -1664,7 +1771,6 @@ namespace GradualSeasons
                         outline += TileSize;
                         if (nx < 0 || ny < 0 || nx + TileSize > data.Width || ny + TileSize > data.Height)
                             continue;
-
                         int touching = CountTouching(data, x0, y0, data, nx, ny, side);
                         if (touching >= ArtCarriesOn)
                             carried += touching;
@@ -1674,6 +1780,63 @@ namespace GradualSeasons
                     return false;
             }
             return true;
+        }
+
+        /// <summary>Get whether a map tile's art is a different drawing in spring, summer and fall rather than the same drawing in other colours (see <see cref="DrawnDifferentlyShare"/>), or <c>null</c> if that can't be told (a tile sheet without those seasonal versions, or a tile that's nearly empty in all of them).</summary>
+        /// <param name="tile">The map tile.</param>
+        /// <param name="currentSeason">The location's season (its own tile sheet is the one loaded now).</param>
+        /// <param name="scratch">Reusable buffers.</param>
+        /// <remarks>Winter isn't compared: snow and bare branches make a tree look like another drawing, while the decorations that change each season are different things in the other seasons too.</remarks>
+        private bool? IsDrawnDifferently(Tile tile, Season currentSeason, KeptPixels.TileScratch scratch)
+        {
+            TileSheet? sheet = tile.TileSheet;
+            if (sheet is null || string.IsNullOrEmpty(sheet.ImageSource))
+                return null;
+            xTile.Dimensions.Rectangle bounds = sheet.GetTileImageBounds(tile.TileIndex);
+
+            Season[] seasons = { Season.Spring, Season.Summer, Season.Fall };
+            SheetData[] versions = new SheetData[seasons.Length];
+            for (int i = 0; i < seasons.Length; i++)
+            {
+                SheetData? data = seasons[i] == currentSeason
+                    ? this.LoadSheet(sheet.ImageSource)
+                    : this.TryGetOtherSheet(sheet.ImageSource, seasons[i], out _, out SheetData? found) ? found : null;
+                if (data is null || !IsInside(bounds, data))
+                    return null;
+                versions[i] = data;
+            }
+
+            int seen = 0;
+            bool different = false;
+            for (int a = 0; a < versions.Length; a++)
+            {
+                for (int b = a + 1; b < versions.Length; b++)
+                {
+                    float one = KeptPixels.GetStructureShare(versions[a].Pixels, versions[a].Width, versions[b].Pixels, versions[b].Width, bounds.X, bounds.Y, skipSnow: false, scratch, out int visible);
+                    float two = KeptPixels.GetStructureShare(versions[b].Pixels, versions[b].Width, versions[a].Pixels, versions[a].Width, bounds.X, bounds.Y, skipSnow: false, scratch, out _);
+                    seen = Math.Max(seen, visible);
+                    different |= Math.Max(one, two) >= DrawnDifferentlyShare;
+                }
+            }
+            return seen >= TileSize ? different : null; // (a tile with fewer than a row's worth of pixels can't be judged)
+        }
+
+        /// <summary>Get whether the map draws anything over the ground on a tile (on the Buildings, Front or AlwaysFront layers).</summary>
+        /// <param name="layers">The map layers drawn over the ground.</param>
+        /// <param name="x">The tile's X position.</param>
+        /// <param name="y">The tile's Y position.</param>
+        /// <param name="width">The map width in tiles.</param>
+        /// <param name="height">The map height in tiles.</param>
+        private static bool DrawsOverGroundAt(List<Layer> layers, int x, int y, int width, int height)
+        {
+            if (x < 0 || y < 0 || x >= width || y >= height)
+                return false;
+            foreach (Layer layer in layers)
+            {
+                if (x < layer.LayerWidth && y < layer.LayerHeight && layer.Tiles[x, y] != null)
+                    return true;
+            }
+            return false;
         }
 
         /// <summary>Find the root of a node in a union-find forest (see <see cref="FindObjects"/>).</summary>
@@ -1702,6 +1865,26 @@ namespace GradualSeasons
         {
             TileSheet? sheet = tile.TileSheet;
             SheetData? pixels = sheet is null || string.IsNullOrEmpty(sheet.ImageSource) ? null : this.LoadSheet(sheet.ImageSource);
+            return this.ShowsAnything(tile, pixels);
+        }
+
+        /// <summary>Get whether a map tile shows anything in another season's version of its tile sheet (false if there's none).</summary>
+        /// <param name="tile">The map tile.</param>
+        /// <param name="season">The season.</param>
+        private bool ShowsAnything(Tile tile, Season season)
+        {
+            TileSheet? sheet = tile.TileSheet;
+            if (sheet is null || string.IsNullOrEmpty(sheet.ImageSource) || !this.TryGetOtherSheet(sheet.ImageSource, season, out _, out SheetData? other))
+                return false;
+            return this.ShowsAnything(tile, other);
+        }
+
+        /// <summary>Get whether a map tile shows anything in a version of its tile sheet.</summary>
+        /// <param name="tile">The map tile.</param>
+        /// <param name="pixels">The tile sheet's pixels, or <c>null</c> if unknown.</param>
+        private bool ShowsAnything(Tile tile, SheetData? pixels)
+        {
+            TileSheet? sheet = tile.TileSheet;
             if (pixels is null)
                 return true; // (can't tell)
             xTile.Dimensions.Rectangle bounds = sheet!.GetTileImageBounds(tile.TileIndex);
@@ -2431,6 +2614,8 @@ namespace GradualSeasons
                     return;
                 if (state.FrameTarget.GroundOnly && group is not (WorldDrawStep.Background or WorldDrawStep.Buildings or WorldDrawStep.Sorted))
                     return; // the bare patches in the middle of winter: the ground and its snowy edges (some on the Front layer, like a river bank's lip), not treetops
+                if (!state.FrameTarget.StandingChanges && group is not WorldDrawStep.Background)
+                    return; // only the ground (the things standing on it switch on day 1, like in the plain game), e.g. for mods that redraw them in 3D
 
                 SpriteBatch batch = Game1.spriteBatch;
                 if (group is WorldDrawStep.Background or WorldDrawStep.AlwaysFront)
@@ -2563,6 +2748,14 @@ namespace GradualSeasons
             SheetData? current = this.LoadSheet(sheet.ImageSource);
             KeptPixels? kept = this.GetKeptPixels(sheet.ImageSource, current, otherPath, other);
             float keptShare = kept != null && current != null ? kept.GetTileShare(bounds.X, bounds.Y, current.Pixels) : 0f;
+
+            // but another mod's ice on the water's own moving tiles (like a frozen fountain) melts with the season, so the thaw
+            // never leaves square blocks of ice on the water (its tile can be kept along with other art next to it in the tile
+            // sheet, like a town retexture's buildings)
+            if (keptShare > 0f && tile is AnimatedTile && current != null && current.Width == other.Width && current.Height == other.Height
+                && kept!.IsIceOverWater(bounds.X, bounds.Y, current.Pixels, other.Pixels))
+                keptShare = 0f;
+
             if (keptShare >= MostlyKeptShare)
                 return Cell.Empty;
 
@@ -2614,8 +2807,9 @@ namespace GradualSeasons
             // lying on the ground around it in its tiles keep following the patches with the ground underneath
             int objectX = 0;
             int objectY = 0;
+            bool objectSwapsWhole = false;
             bool wholeObject = target.ObjectClumps && group != WorldDrawStep.Background && currentPixels != null
-                && this.TryGetWholeObject(location, layer, x, y, target.OverlaySeason, out objectX, out objectY);
+                && this.TryGetWholeObject(location, layer, x, y, target.OverlaySeason, out objectX, out objectY, out objectSwapsWhole);
             bool smallObject = !bareHere && target.BareShare > 0f && group == WorldDrawStep.Buildings && currentPixels != null && this.IsSmallObject(location, x, y);
             int groundSnow = 0;
             if (wholeObject || smallObject)
@@ -2659,7 +2853,8 @@ namespace GradualSeasons
             float groundBareThreshold = target.BareShare > 0f ? FieldQuantiles.Get(1f - target.BareShare) : float.PositiveInfinity;
             int shown = ComposeTile(other.Pixels, other.Width, bounds.X, bounds.Y, currentPixels, keep, orientation, x, y, state.Seed, threshold, target.Ramp, GetSpeckleRate(target), pathBias, state.Mask, shadeEdges: snow, state.CellPixels, out bool anyEdge, out int covered, below, bareThreshold, bareShows: !snow, strictBare: strictBare, fromHighEnd: target.FromHighEnd, bareMask: bareMask, dryGrass: target.DryGrass, snowRim: snowRim,
                 bareSource: bareSource, dryGrassBareOnly: target.DryGrassBareOnly, greenGrass: target.GreenGrass, dusting: target.Dusting,
-                objectMask: wholeObject ? state.ObjectMask : null, objectShare: wholeObject ? FieldQuantiles.GetShare(Field(state.Seed, objectX, objectY)) : 0f, groundBareThreshold: groundBareThreshold, belowNow: below != null ? state.BelowNowPixels : null);
+                objectMask: wholeObject ? state.ObjectMask : null, objectShare: wholeObject ? FieldQuantiles.GetShare(Field(state.Seed, objectX, objectY)) : 0f, groundBareThreshold: groundBareThreshold, belowNow: below != null ? state.BelowNowPixels : null,
+                objectStays: wholeObject && objectSwapsWhole);
 
             // the water itself (and the ice on it) fades evenly over whatever the patches drew, so only the bank follows them
             if (water && currentPixels != null)
@@ -2844,6 +3039,9 @@ namespace GradualSeasons
                 {
                     KeptPixels? kept = this.GetKeptPixels(sheet.ImageSource, current, otherPath, other);
                     float keptShare = kept?.GetTileShare(bounds.X, bounds.Y, current.Pixels) ?? 0f;
+                    if (keptShare > 0f && tile is AnimatedTile && other.Width == current.Width && other.Height == current.Height
+                        && kept!.IsIceOverWater(bounds.X, bounds.Y, current.Pixels, other.Pixels))
+                        keptShare = 0f; // (another mod's ice on the water melts with the season, as in BuildCell)
                     if (keptShare >= MostlyKeptShare)
                         other = null;
                     else if (keptShare > 0f)
@@ -3001,6 +3199,28 @@ namespace GradualSeasons
             return waiting;
         }
 
+        /// <summary>Create a texture whose pixels this mod keeps changing while you play (the atlas of partly turned tiles, the paths worn into the snow).</summary>
+        /// <param name="device">The graphics device.</param>
+        /// <param name="width">The width in pixels.</param>
+        /// <param name="height">The height in pixels.</param>
+        /// <remarks>
+        /// It's made as a render target, which works like any texture here but tells mods that keep their own reworked copy of every
+        /// texture (like SDV-Radiance's SheetUpscale, which keeps a smoothed copy at twice the size) that its pixels change, so they draw
+        /// it as it is. Otherwise they'd keep drawing their first copy, and the tiles added since would show as missing or wrong squares
+        /// until the effect was turned off and on again.
+        /// </remarks>
+        internal static Texture2D CreateLiveTexture(GraphicsDevice device, int width, int height)
+        {
+            return new RenderTarget2D(device, width, height, false, SurfaceFormat.Color, DepthFormat.None, 0, RenderTargetUsage.PreserveContents);
+        }
+
+        /// <summary>Get whether a texture made with <see cref="CreateLiveTexture"/> lost its pixels (which can happen to render targets when the graphics device is reset on some systems), so it needs filling again.</summary>
+        /// <param name="texture">The texture.</param>
+        internal static bool LostContent(Texture2D? texture)
+        {
+            return texture is RenderTarget2D { IsContentLost: true };
+        }
+
         /// <summary>Add the tile in <see cref="ScreenState.CellPixels"/> to the atlas, or wait for the next frame if it's full.</summary>
         /// <param name="state">The screen state.</param>
         /// <param name="tint">The colour to draw the tile with.</param>
@@ -3013,7 +3233,7 @@ namespace GradualSeasons
             }
             int page = state.NextSlot / AtlasCapacity;
             while (state.Atlases.Count <= page)
-                state.Atlases.Add(new Texture2D(Game1.graphics.GraphicsDevice, AtlasSize, AtlasSize));
+                state.Atlases.Add(CreateLiveTexture(Game1.graphics.GraphicsDevice, AtlasSize, AtlasSize));
             Rectangle area = state.AddToAtlas(state.CellPixels);
             return new Cell(state.Atlases[page], area, tint);
         }
@@ -3496,6 +3716,9 @@ namespace GradualSeasons
             /// <summary>The bottom tile's Y position.</summary>
             public readonly int MaxY;
 
+            /// <summary>Whether it's a different thing in each season (like the flower bed decoration in town: flower pots, palms, pumpkins and hay bales, then a decorated tree), so it switches as a whole on the first day of the season like the game's own instead of changing bit by bit; the ground around it still follows the patches (see <see cref="FindObjects"/>).</summary>
+            public readonly bool SwapsWhole;
+
             /// <summary>Whether it's small enough to change on its own.</summary>
             public bool IsSmall => this.Tiles <= SmallObjectTiles && this.MaxX - this.MinX < MaxObjectSpan && this.MaxY - this.MinY < MaxObjectSpan;
 
@@ -3512,14 +3735,21 @@ namespace GradualSeasons
                 return new ObjectGroup(this.Tiles + other.Tiles, Math.Min(this.MinX, other.MinX), Math.Min(this.MinY, other.MinY), Math.Max(this.MaxX, other.MaxX), Math.Max(this.MaxY, other.MaxY));
             }
 
+            /// <summary>Get a copy that switches as a whole on the first day of the season (see <see cref="SwapsWhole"/>).</summary>
+            public ObjectGroup SwappedWhole()
+            {
+                return new ObjectGroup(this.Tiles, this.MinX, this.MinY, this.MaxX, this.MaxY, swapsWhole: true);
+            }
+
             /// <summary>Construct an instance.</summary>
-            public ObjectGroup(int tiles, int minX, int minY, int maxX, int maxY)
+            public ObjectGroup(int tiles, int minX, int minY, int maxX, int maxY, bool swapsWhole = false)
             {
                 this.Tiles = tiles;
                 this.MinX = minX;
                 this.MinY = minY;
                 this.MaxX = maxX;
                 this.MaxY = maxY;
+                this.SwapsWhole = swapsWhole;
             }
         }
 
@@ -3705,6 +3935,26 @@ namespace GradualSeasons
                 this.AtlasFull = false;
                 this.Row = -1;
                 this.RowChanged = false;
+            }
+
+            /// <summary>Get whether any atlas page lost its pixels (see <see cref="CreateLiveTexture"/>).</summary>
+            public bool AtlasLostContent()
+            {
+                foreach (Texture2D page in this.Atlases)
+                {
+                    if (LostContent(page))
+                        return true;
+                }
+                return false;
+            }
+
+            /// <summary>Throw away every atlas page and cell, so they're made again from scratch.</summary>
+            public void ResetAtlas()
+            {
+                foreach (Texture2D page in this.Atlases)
+                    page.Dispose();
+                this.Atlases.Clear();
+                this.ClearCells();
             }
 
             /// <summary>Put a tile's pixels in the next free atlas cell. Call <see cref="UploadAtlasRow"/> before drawing from it.</summary>
@@ -3894,9 +4144,10 @@ namespace GradualSeasons
     /// then an opening with a disk (a grey-scale "min of max", then "max of min") takes out every dip and bump narrower than the disk,
     /// and a soft blur rounds off the flat sides and corners that leaves. Any level cut from the result gives whole, rounded patches, and
     /// since every season change cuts the same pattern, the patches still grow from the same spots and never leave a band between two
-    /// levels. The noise is read on grids turned to odd angles, so no edge follows the map's tile grid, and the edges wobble a little by
-    /// reading the pattern a few pixels off, so they look natural instead of drawn with a compass. The grid is built in chunks, which are
-    /// kept for each location.
+    /// levels. The noise is read on grids turned to odd angles, so no edge follows the map's tile grid; it's read a little off (up to two
+    /// tiles, bending slowly) before the clean-up, so its long valleys and ridges curve instead of leaving patches with straight sides;
+    /// and the edges wander by reading the cleaned-up pattern a few pixels off at several sizes, so they look natural instead of drawn
+    /// with a ruler or a compass. The grid is built in chunks, which are kept for each location.
     /// </remarks>
     internal static class PatchField
     {
@@ -3912,21 +4163,29 @@ namespace GradualSeasons
         /// <summary>The radius of the clean-up disk in grid cells (3 cells is 12 pixels, so nothing narrower than about 24 pixels is left).</summary>
         private const int Radius = 3;
 
-        /// <summary>How soft the blur after the clean-up is (its standard deviation, in grid cells).</summary>
-        private const float BlurSigma = 2f;
+        /// <summary>How soft the blur after the clean-up is (its standard deviation, in grid cells). It rounds off the flat sides the clean-up leaves, which would otherwise show as edges that stay on one straight line for days.</summary>
+        private const float BlurSigma = 4f;
 
-        /// <summary>How far the blur reaches each side, in grid cells.</summary>
-        private const int BlurRadius = 6;
+        /// <summary>How far the blur reaches each side, in grid cells (three standard deviations).</summary>
+        private const int BlurRadius = 12;
+
+        /// <summary>How the raw noise is bent before the clean-up, so its long valleys and ridges curve and the patches built from them have no straight sides: how far (in pixels) over what size (the noise cell, in pixels), with the salts for the X and Y offsets.</summary>
+        private static readonly (float Distance, float Cell, int SaltX, int SaltY)[] RawBends =
+        {
+            (32f, 131f, 41, 42)
+        };
 
         /// <summary>The extra cells each side of a chunk that its clean-up and blur read (four passes of the disk, then the blur).</summary>
         private const int Margin = 4 * Radius + BlurRadius;
 
-        /// <summary>How the edges bend, so they're uneven like real snow and never long straight lines: how far (in pixels) over what size (the noise cell, in pixels), with the salts for the X and Y offsets. Each is small for its size, so the bends never fold a patch into new strips or flecks.</summary>
+        /// <summary>How the edges bend, so they're uneven like real snow and grass and never long straight lines: how far (in pixels) over what size (the noise cell, in pixels), with the salts for the X and Y offsets. Each is small for its size, so the bends never fold a patch into new strips or flecks.</summary>
+        /// <remarks>Before 1.2.1 the biggest bend was 7 pixels over 41, which left some edges as long, nearly straight lines a few tiles long (like down the middle of the grass bed by the town square in late spring); bends of a tile over four tiles, with smaller ones on top, make every edge wander.</remarks>
         private static readonly (float Distance, float Cell, int SaltX, int SaltY)[] Bends =
         {
-            (7f, 41f, 35, 36),
-            (3.5f, 13f, 33, 34),
-            (1.5f, 5f, 31, 32)
+            (16f, 61f, 37, 38),
+            (10f, 31f, 35, 36),
+            (5f, 15f, 33, 34),
+            (2f, 7f, 31, 32)
         };
 
         /// <summary>The noise layers the pattern is made of: weight, cell size in pixels, salt, and the angle their grid is turned by (so no edge lines up with the map's tiles).</summary>
@@ -4067,9 +4326,19 @@ namespace GradualSeasons
                 for (int column = 0; column < size; column++)
                 {
                     float pixelX = (originX + column) * Step;
+
+                    // (read a little off, so the noise's long valleys and ridges curve)
+                    float readX = pixelX;
+                    float readY = pixelY;
+                    foreach (var bend in RawBends)
+                    {
+                        readX += (GroundLayer.ValueNoise(seed, (int)pixelX, (int)pixelY, bend.Cell, bend.SaltX) - 0.5f) * 2f * bend.Distance;
+                        readY += (GroundLayer.ValueNoise(seed, (int)pixelX, (int)pixelY, bend.Cell, bend.SaltY) - 0.5f) * 2f * bend.Distance;
+                    }
+
                     float value = 0f;
                     foreach (var layer in Layers)
-                        value += layer.Weight * TurnedNoise(seed, pixelX, pixelY, layer.Cell, layer.Salt, layer.Cos, layer.Sin);
+                        value += layer.Weight * TurnedNoise(seed, readX, readY, layer.Cell, layer.Salt, layer.Cos, layer.Sin);
                     values[row * size + column] = value;
                 }
             }

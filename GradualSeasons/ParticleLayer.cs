@@ -345,9 +345,9 @@ namespace GradualSeasons
                         if (raining)
                             targets.Sleet = full;
                     }
-                    else if (dry)
+                    else if (dry && config.EnableSpringSnowfall)
                     {
-                        // early spring: light flurries on dry days, fading out
+                        // early spring: light flurries on dry days, fading out (unless snowfall in spring is turned off)
                         targets.Snow = full;
                     }
                     break;
