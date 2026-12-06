@@ -79,6 +79,16 @@ namespace GradualSeasons
             this.Monitor = monitor;
         }
 
+        /// <summary>Decide tomorrow's forecast again after a setting changed during the day, starting from the game's own forecast (an earlier change today is undone first, unless something else like a Rain Totem changed the forecast since).</summary>
+        /// <param name="config">The mod settings.</param>
+        public void DecideAgain(ModConfig config)
+        {
+            if (Context.IsMainPlayer && this.LastDecision is { Changed: true } last && Game1.weatherForTomorrow == last.FinalForecast
+                && last.DecidedOnTotalDays == new WorldDate(Game1.year, Game1.season, Game1.dayOfMonth).TotalDays)
+                Game1.netWorldState.Value.WeatherForTomorrow = Game1.weatherForTomorrow = last.OriginalForecast;
+            this.OnDayStarted(config);
+        }
+
         /// <summary>Forget the last decision (e.g. when returning to the title screen).</summary>
         public void Reset()
         {

@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <LangVersion>10.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <RootNamespace>Harness</RootNamespace>
+    <!-- the game folder (pass -p:GamePath=... if yours is elsewhere), and the mod's own source next to this tools folder -->
+    <GamePath Condition="'$(GamePath)' == ''">E:\steam\steamapps\common\Stardew Valley</GamePath>
+    <ModDir>$(MSBuildProjectDirectory)\..\..\GradualSeasons</ModDir>
+  </PropertyGroup>
+
+  <!-- compile the mod's own source files, unchanged -->
+  <ItemGroup>
+    <Compile Include="$(ModDir)\SpriteFactory.cs" Link="Mod\SpriteFactory.cs" />
+    <Compile Include="$(ModDir)\TransitionSchedule.cs" Link="Mod\TransitionSchedule.cs" />
+    <Compile Include="$(ModDir)\ModConfig.cs" Link="Mod\ModConfig.cs" />
+    <Compile Include="$(ModDir)\ParticleLayer.cs" Link="Mod\ParticleLayer.cs" />
+    <Compile Include="$(ModDir)\GroundLayer.cs" Link="Mod\GroundLayer.cs" />
+    <Compile Include="$(ModDir)\TextureBlender.cs" Link="Mod\TextureBlender.cs" />
+    <Compile Include="$(ModDir)\SeasonTileLayer.cs" Link="Mod\SeasonTileLayer.cs" />
+    <Compile Include="$(ModDir)\SeasonTileLayer.LineFinder.cs" Link="Mod\SeasonTileLayer.LineFinder.cs" />
+    <Compile Include="$(ModDir)\PatchField.cs" Link="Mod\PatchField.cs" />
+    <Compile Include="$(ModDir)\RoofSnow.cs" Link="Mod\RoofSnow.cs" />
+    <Compile Include="$(ModDir)\VanillaArt.cs" Link="Mod\VanillaArt.cs" />
+    <Compile Include="$(ModDir)\WeatherNudger.cs" Link="Mod\WeatherNudger.cs" />
+    <Compile Include="$(ModDir)\FootprintLayer.cs" Link="Mod\FootprintLayer.cs" />
+    <Compile Include="$(ModDir)\SnowPaths.cs" Link="Mod\SnowPaths.cs" />
+    <Compile Include="$(ModDir)\TextureUpload.cs" Link="Mod\TextureUpload.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="Stardew Valley" HintPath="$(GamePath)\Stardew Valley.dll" Private="true" />
+    <Reference Include="StardewValley.GameData" HintPath="$(GamePath)\StardewValley.GameData.dll" Private="true" />
+    <Reference Include="MonoGame.Framework" HintPath="$(GamePath)\MonoGame.Framework.dll" Private="true" />
+    <Reference Include="xTile" HintPath="$(GamePath)\xTile.dll" Private="true" />
+    <Reference Include="StardewModdingAPI" HintPath="$(GamePath)\StardewModdingAPI.dll" Private="true" />
+    <Reference Include="SMAPI.Toolkit.CoreInterfaces" HintPath="$(GamePath)\smapi-internal\SMAPI.Toolkit.CoreInterfaces.dll" Private="true" />
+  </ItemGroup>
+
+</Project>

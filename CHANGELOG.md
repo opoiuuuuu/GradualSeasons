@@ -1,5 +1,77 @@
 # Changelog
 
+## 1.2.3
+
+- **New:** `gs_find_lines` console command. Type it in the SMAPI console while snow is coming or going, and it looks
+  over the whole place you're in for snow that stops in a perfectly straight line along the map's tile grid: lines
+  (marked in red) and squares (marked in yellow) for 30 seconds, with their tile positions listed in the console.
+  Handy for reporting a spot that looks wrong. `gs_find_lines all` checks every outdoor place in the game, including
+  other mods' towns and areas. It works a little each frame, so the game keeps running while it looks. You can also set a key for it under
+  Controls in Generic Mod Config Menu ("Check for straight snow lines", `FindLinesKey`): it says what it found on
+  screen, and saves a report to paste into a bug report (`line-report.txt` in the mod's folder, also copied to the
+  clipboard).
+- **Improved:** Arriving somewhere is much smoother. While the screen is still dark after a warp, the changes on screen
+  are prepared a little each frame and shown once they're ready, so the fade-in never stalls on one long frame (in a
+  130-mod pack the worst first frame went from about 220 ms to 80 ms, and most from about 57 ms to 14 ms). The work each place needs for the day (reading the tile sheets of
+  each season, finding which art other mods changed, finding the small things drawn on the map) is now done while the
+  day loads, for the farm, the town and the places around them, instead of the first time you walk in. Going back to a
+  place you just left shows its changes at once instead of working them all out again. The tiles just off screen are
+  prepared a little each frame, so walking into a new part of the map no longer prepares a whole strip of tiles at
+  once. Preparing a tile is about twice as fast, and when another mod reloads one tile sheet (Content Patcher does
+  this as you move around) only that sheet is read again, not all of them. On days when no leaves or petals fall,
+  arriving somewhere no longer scans the place for trees (it took up to about 25 ms the first time in town).
+- **Improved:** Less work every frame, so walking around stays smoother, most of all at high refresh rates. New tiles
+  are sent to the graphics card without making the game wait for the graphics card to finish everything else first
+  (the game's own way of sending them waits every time; it's only used if a quick test at start-up shows the faster
+  way works on your system). The changes on the ground are drawn with a few draw calls instead of one for nearly every
+  tile, and the worn paths in the snow are worked out a tile at a time instead of pixel by pixel.
+- **Improved:** Walking into a new part of the map is smoother, with fewer stutters: the season patches are worked out
+  ahead of time on a spare core of your processor, and only the newly changed tiles are sent to your graphics card,
+  once a frame (it used to send a whole strip of them for each map layer).
+- **New:** A catch-all for recolours and other mods' tile sheets. Gradual Seasons tells water and snow apart by colour,
+  tuned to the game's own colours; now it also checks what each pixel is in the other seasons' versions of the same tile
+  sheet and in the game's own art, so water a recolour or a mod's own tile sheet paints in other colours still fades evenly
+  all at once, and snow a recolour tints still gets its pale blue edge in the thaw.
+- **New:** A safety net for straight edges. Wherever a patch would still stop in a straight line exactly on a tile
+  edge, next to a tile that could change there but doesn't (for whatever reason, like another mod's art that stays
+  until the season changes), the patch now pulls back from the tile edge in a natural wobble of a few pixels, so the
+  leftover snow or grass looks like it's lying there instead of cut out along the map's grid. A tile hemmed in on three
+  sides pulls back further, and one hemmed in all round keeps the look around it, so there are no tile-shaped holes (like
+  on Willy's roof when another mod's snowy roof tiles stay until the season changes). It works across map layers, and on
+  flipped or turned tiles from mod maps.
+- **New:** "Winter in the first spring" setting (`WinterInFirstSpring`, off by default). A new game starts in spring
+  with no winter before it, so its first days have no leftover snow or cold snaps; turn this on to have winter linger
+  into year 1's first spring too, like every later spring. A new game asks you on its first morning, once the intro
+  is over.
+- **Fixed:** The pale blue outline along the snow is no longer drawn across art that looks the same in both seasons,
+  like Ridgeside Village's sky over its cliff, where it showed as thin dark lines in winter.
+- **Fixed:** In late winter, the melting snow no longer stops in perfectly straight lines along some tile edges (and
+  the odd square, like on a cliff top in the Cindersap Forest): the snow's pale blue edge now follows a patch into the
+  next tile instead of stopping at the tile edge.
+- **Fixed:** With a recolour whose water is greyer in one season (like DaisyNiko's Earthy Recolour's spring water),
+  ponds, rivers and lakes no longer change colour in blotchy patches: the water fades evenly all at once, like with the
+  game's own water.
+- **Fixed:** With a recolour that covers every season but leaves a few tiles as the game's own in one of them (like
+  DaisyNiko's Earthy Recolour, which recolours some winter snow and rock but not their spring versions), those tiles now
+  change with the season like the rest, so a map like the Mountain no longer waits for day 1 instead of changing
+  gradually. Water on another mod's art that's held until the season changes also fades evenly with the pond, so a lake
+  never shows square blocks.
+- **Fixed:** Stone paths and roads no longer show blocky, tile-shaped patches while the seasons change: the tire
+  tracks on the Backwoods road now change along with the rest of the road, and stepping stones (like in front of the
+  Saloon and Marnie's ranch) change with the ground they lie on instead of as squares. They still clear of snow a
+  little later, like paths. Where a path meets a bridge or a paved square, each pixel now changes with what it belongs
+  to, the paving or the ground around it, so the ends of bridges no longer change as square blocks and paved squares
+  no longer show a straight line along their edges.
+- **Fixed:** With Stardew Valley Expanded, the town's roofs (Harvey's clinic, Pierre's, the Saloon, the houses) no
+  longer show red squares and leftover autumn leaves on the snow in late fall: SVE paints fallen leaves on its autumn
+  roofs, which Gradual Seasons mistook for another mod's art for that season only and kept, tile by tile. Small
+  details spread over a roof now change with the season like the rest of it.
+- **Fixed:** Snow on the basic Coop, Big Coop, Barn and Big Barn now covers their whole roof. They borrow the upgraded
+  building's roof outline, which doesn't quite fit: the snow ended in a straight line across the Coop's roof and
+  spilled onto its pen, and missed the bottom of the barns' roofs.
+- **Fixed:** A "Broke loop while loading" warning in the SMAPI log for buildings with their own paint mask (like SVE's
+  Premium Coop).
+
 ## 1.2.2
 
 - **New:** "Snowfall in early spring" setting (`EnableSpringSnowfall`, on by default). Turn it off and no snow falls

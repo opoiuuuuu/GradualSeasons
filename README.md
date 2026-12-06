@@ -72,6 +72,7 @@ Edit `Mods/GradualSeasons/config.json` (created the first time you start the gam
 | `EnableSpringToSummer`, `EnableSummerToFall`, `EnableFallToWinter`, `EnableWinterToSpring` | `true` | Blend that season change (off: it switches on day 1 like the base game). |
 | `EnableWeatherChanges` | `true` | Let transitions change tomorrow's forecast (host only). |
 | `EnableSpringSnowfall` | `true` | Snow can still fall in the first days of spring: light flurries on dry days, and cold snaps turning rain into a snow day (off: no snow falls in spring, while the last snow on the ground still melts gradually). |
+| `WinterInFirstSpring` | `false` | Winter lingers into a new save's first spring too, like every later spring (off: year 1 starts clean, since there was no winter before it). A new game asks on its first morning and saves the answer here. |
 | `WeatherSnowInLateFall`, `WeatherThawAndColdSnaps`, `WeatherStorms` | `true` | Each kind of weather change (need `EnableWeatherChanges`). |
 | `EnableParticles` | `true` | Draw the snow, sleet, leaf and petal particles. |
 | `EnableFallingSnow`, `EnableFallingLeaves`, `EnableFallingPetals` | `true` | Each kind of falling particle (needs `EnableParticles`). |
@@ -93,6 +94,7 @@ Edit `Mods/GradualSeasons/config.json` (created the first time you start the gam
 | `LingerDays` | `3` | Days at the start of each season when the old one lingers (0–7). |
 | `RampDaysByChange`, `LingerDaysByChange` | `{}` | Different days for some season changes, like `{ "FallToWinter": 10 }`. |
 | `HideChangesKey` | `""` | Hold to hide the changes and compare with the plain game. |
+| `FindLinesKey` | `""` | Check the place you're in for straight snow lines: marks them, says what it found, and saves a report to paste into a bug report (`line-report.txt`, also copied to the clipboard). |
 | `Strength` | `1.0` | Multiplies every chance, particle count and how fast things change (0–2). |
 | `MaxParticles` | `150` | Most particles of one kind on screen. |
 | `ShowDuringFestivals` | `false` | Also show particles and map changes during festivals. |
@@ -105,6 +107,9 @@ Type these in the SMAPI console while a save is loaded:
 - `gs_status`: the date, today's and tomorrow's transition intensity, tomorrow's forecast, and what the mod changed.
 - `gs_preview <season> <day>` (for example `gs_preview fall 26`): preview another date's particles and map change
   without changing the date. `gs_preview off` stops it.
+- `gs_find_lines`: looks over the place you're in for snow that stops in a perfectly straight line along the tile grid
+  (while snow is coming or going), marks the spots for 30 seconds and lists their tile positions. `gs_find_lines all`
+  checks every outdoor place in the game, including other mods' towns and areas.
 
 SMAPI's own `world_setseason` and `world_setday` commands work too: the map, trees and buildings follow the new
 date within a second.
@@ -178,6 +183,17 @@ The mod's own pixel art lives in `GradualSeasons/SpriteFactory.cs` as text grids
 `python tools/generate_sprites.py` turns those grids into `GradualSeasons/assets/*.png` and
 `preview/particles_preview.png` (it needs Pillow: `python -m pip install pillow`).
 
+### Tests
+
+```
+dotnet build tools/harness/Harness.csproj -c Release
+```
+
+Then run the `Harness` program it builds (in `tools/harness/bin/Release/net6.0/`). It should end with every
+check passed (like `339/339 checks passed`; the number grows as checks are added). If your game isn't at `E:\steam\steamapps\common\Stardew Valley`, add
+`-p:GamePath="<your game folder>"` to the build. `gsdump` and `gsplaytool` are small SMAPI mods for testing in the
+game; build them the same way and copy them into `Mods` only while testing.
+
 ### Project layout
 
 ```
@@ -188,6 +204,9 @@ GradualSeasons/                  the mod
 ├── *.cs                         the code (see "How it works")
 └── assets/                      particles.png, ground.png
 tools/generate_sprites.py        rebuilds the PNGs from SpriteFactory.cs
+tools/harness/                   checks on the mod's own code, no game needed
+tools/gsdump/                    test helper mod: sleeps a save copy to set dates, takes pictures, runs gs_find_lines
+tools/gsplaytool/                test helper mod: keys to change the date, weather and time, and a god mode
 preview/particles_preview.png    enlarged preview of the sprites
 docs/images/                     screenshots for this page
 CHANGELOG.md                     what changed in each version

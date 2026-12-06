@@ -75,7 +75,7 @@ namespace GradualSeasons
         /// changed the building's look but not its mask) get a snow cap. Without a mask, only the drawn area gets a snow cap
         /// (other parts of the texture may be animation frames, like a mill's sails).
         /// </remarks>
-        public static bool[] FindRoof(Color[] pixels, int width, int height, Color[]? mask, Rectangle sourceRect, uint seed, float minMaskFit, out int mismatchedFrames)
+        public static bool[] FindRoof(Color[] pixels, int width, int height, Color[]? mask, Rectangle sourceRect, uint seed, float minMaskFit, out int mismatchedFrames, bool borrowedMask = false)
         {
             bool[] roof = new bool[width * height];
             mismatchedFrames = 0;
@@ -125,6 +125,8 @@ namespace GradualSeasons
                                 roof[index] = IsRoof(mask[index]) && pixels[index].A >= SolidAlpha;
                             }
                         }
+                        if (borrowedMask)
+                            FitBorrowedRoof(pixels, width, frame, roof);
                     }
                     else if (frame.Width == frameWidth && frame.Height == frameHeight)
                         AddCap(pixels, width, frame, roof, seed);
@@ -132,6 +134,157 @@ namespace GradualSeasons
             }
 
             return roof;
+        }
+
+        /// <summary>Fit a roof borrowed from an upgraded building's paint mask to this building's own roof (see <see cref="FindRoof"/>).</summary>
+        /// <param name="pixels">The building texture's pixels.</param>
+        /// <param name="width">The texture width.</param>
+        /// <param name="frame">The frame being fitted.</param>
+        /// <param name="roof">The roof from the borrowed mask, replaced in place within the frame.</param>
+        /// <remarks>
+        /// The upgraded roof is a bit bigger and sits a little differently (the basic coop's spills over its pen and stops short
+        /// of its right slope, and the basic barn's misses the bottom row of shingles), so its outline would leave a straight edge
+        /// of snow. The upper half of the borrowed roof is surely roof, so its shingle colours are taken from there and the roof is
+        /// grown from it over the touching pixels of those colours. Thin lines of the same colours (wall edges, fence posts) are
+        /// left out, so it doesn't run down the walls.
+        /// </remarks>
+        private static void FitBorrowedRoof(Color[] pixels, int width, Rectangle frame, bool[] roof)
+        {
+            int frameWidth = frame.Width;
+            int frameHeight = frame.Height;
+            int top = int.MaxValue;
+            int bottom = -1;
+            int borrowed = 0;
+            for (int y = frame.Top; y < frame.Bottom; y++)
+            {
+                for (int x = frame.Left; x < frame.Right; x++)
+                {
+                    if (roof[y * width + x])
+                    {
+                        top = Math.Min(top, y);
+                        bottom = Math.Max(bottom, y);
+                        borrowed++;
+                    }
+                }
+            }
+            if (borrowed == 0)
+                return;
+            int middle = top + (bottom - top) / 2;
+
+            // the shingle colours, from the upper half of the borrowed roof
+            System.Collections.Generic.Dictionary<uint, int> counts = new();
+            int core = 0;
+            for (int y = top; y < middle; y++)
+            {
+                for (int x = frame.Left; x < frame.Right; x++)
+                {
+                    int index = y * width + x;
+                    if (!roof[index])
+                        continue;
+                    counts.TryGetValue(pixels[index].PackedValue, out int count);
+                    counts[pixels[index].PackedValue] = count + 1;
+                    core++;
+                }
+            }
+            int minCount = Math.Max(3, (int)(core * 0.002f));
+
+            // the pixels of those colours, without thin lines (opened: shrunk twice, then grown back twice within them)
+            bool[] shingles = new bool[frameWidth * frameHeight];
+            for (int y = 0; y < frameHeight; y++)
+            {
+                for (int x = 0; x < frameWidth; x++)
+                {
+                    Color pixel = pixels[(frame.Top + y) * width + frame.Left + x];
+                    shingles[y * frameWidth + x] = pixel.A >= SolidAlpha && counts.TryGetValue(pixel.PackedValue, out int count) && count >= minCount;
+                }
+            }
+            bool[] open = Spread(Spread(shingles, frameWidth, frameHeight, grow: false), frameWidth, frameHeight, grow: false);
+            open = Spread(open, frameWidth, frameHeight, grow: true);
+            for (int i = 0; i < open.Length; i++)
+                open[i] &= shingles[i];
+            open = Spread(open, frameWidth, frameHeight, grow: true);
+            for (int i = 0; i < open.Length; i++)
+                open[i] &= shingles[i];
+
+            // grow from the upper half over touching shingles, down to a tile below the borrowed roof
+            bool[] grown = new bool[open.Length];
+            System.Collections.Generic.Queue<int> pending = new();
+            for (int y = top; y < middle; y++)
+            {
+                for (int x = frame.Left; x < frame.Right; x++)
+                {
+                    int local = (y - frame.Top) * frameWidth + x - frame.Left;
+                    if (roof[y * width + x] && open[local] && !grown[local])
+                    {
+                        grown[local] = true;
+                        pending.Enqueue(local);
+                    }
+                }
+            }
+            int lowest = Math.Min(frameHeight, bottom - frame.Top + 17);
+            int total = 0;
+            while (pending.Count > 0)
+            {
+                int local = pending.Dequeue();
+                total++;
+                int lx = local % frameWidth;
+                int ly = local / frameWidth;
+                for (int side = 0; side < 4; side++)
+                {
+                    int nx = lx + (side == 0 ? -1 : side == 1 ? 1 : 0);
+                    int ny = ly + (side == 2 ? -1 : side == 3 ? 1 : 0);
+                    if (nx < 0 || ny < 0 || nx >= frameWidth || ny >= lowest)
+                        continue;
+                    int next = ny * frameWidth + nx;
+                    if (open[next] && !grown[next])
+                    {
+                        grown[next] = true;
+                        pending.Enqueue(next);
+                    }
+                }
+            }
+
+            // (if the colours don't make a roof, like another mod's very different art, keep the borrowed outline)
+            if (total < borrowed / 2)
+                return;
+            for (int y = 0; y < frameHeight; y++)
+            {
+                for (int x = 0; x < frameWidth; x++)
+                    roof[(frame.Top + y) * width + frame.Left + x] = grown[y * frameWidth + x];
+            }
+        }
+
+        /// <summary>Grow or shrink a set of pixels by one pixel in every direction (including diagonals).</summary>
+        /// <param name="set">The pixels, row by row.</param>
+        /// <param name="width">The width.</param>
+        /// <param name="height">The height.</param>
+        /// <param name="grow">Whether to grow (any neighbour set) rather than shrink (every neighbour set; outside counts as unset).</param>
+        private static bool[] Spread(bool[] set, int width, int height, bool grow)
+        {
+            bool[] result = new bool[set.Length];
+            for (int y = 0; y < height; y++)
+            {
+                for (int x = 0; x < width; x++)
+                {
+                    bool value = !grow;
+                    for (int dy = -1; dy <= 1 && value != grow; dy++)
+                    {
+                        for (int dx = -1; dx <= 1; dx++)
+                        {
+                            int nx = x + dx;
+                            int ny = y + dy;
+                            bool neighbour = nx >= 0 && ny >= 0 && nx < width && ny < height && set[ny * width + nx];
+                            if (neighbour == grow)
+                            {
+                                value = grow;
+                                break;
+                            }
+                        }
+                    }
+                    result[y * width + x] = value;
+                }
+            }
+            return result;
         }
 
         /// <summary>Cover roof pixels with snow.</summary>

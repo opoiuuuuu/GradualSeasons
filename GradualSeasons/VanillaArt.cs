@@ -26,8 +26,11 @@ namespace GradualSeasons
         /// <summary>Whether reading failed in a way that would fail again, so it isn't tried any more this session.</summary>
         private static bool Disabled;
 
-        /// <summary>The images read so far, by relative path (kept until <see cref="ClearCache"/>, since other mods' art can be reloaded many times a day).</summary>
-        private static readonly System.Collections.Generic.Dictionary<string, (Color[] Pixels, int Width, int Height)?> Cache = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>The images read so far, by relative path, with the last day each was used (kept while they're used, see <see cref="StartDay"/>; the game's own files don't change while it runs).</summary>
+        private static readonly System.Collections.Generic.Dictionary<string, ((Color[] Pixels, int Width, int Height)? Image, int LastUsed)> Cache = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Today's date key (see <see cref="StartDay"/>).</summary>
+        private static int Today;
 
 
         /*********
@@ -51,7 +54,13 @@ namespace GradualSeasons
                 string relativePath = assetName.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
                 if (relativePath.EndsWith(".xnb", StringComparison.OrdinalIgnoreCase))
                     relativePath = relativePath[..^4];
-                if (!Cache.TryGetValue(relativePath, out var image))
+                (Color[] Pixels, int Width, int Height)? image;
+                if (Cache.TryGetValue(relativePath, out var cached))
+                {
+                    image = cached.Image;
+                    Cache[relativePath] = (image, Today);
+                }
+                else
                 {
                     image = null;
                     string root = Constants.ContentPath;
@@ -63,7 +72,7 @@ namespace GradualSeasons
                         texture.GetData(pixels);
                         image = (pixels, texture.Width, texture.Height);
                     }
-                    Cache[relativePath] = image; // null if it's not one of the game's own images
+                    Cache[relativePath] = (image, Today); // null if it's not one of the game's own images
                 }
 
                 if (image is null)
@@ -81,10 +90,22 @@ namespace GradualSeasons
         }
 
 
-        /// <summary>Forget the images read so far (called each day, so they don't use memory once the transition is over).</summary>
+        /// <summary>Forget the images read so far.</summary>
         public static void ClearCache()
         {
             Cache.Clear();
+        }
+
+        /// <summary>Start a new day: forget the images not used yesterday or today, so they don't use memory once a transition is over, while the ones used every day of a transition are read from the game's files only once.</summary>
+        /// <param name="dateKey">Today's date key (one more each day).</param>
+        public static void StartDay(int dateKey)
+        {
+            Today = dateKey;
+            foreach (string path in new System.Collections.Generic.List<string>(Cache.Keys))
+            {
+                if (Cache[path].LastUsed < dateKey - 1)
+                    Cache.Remove(path);
+            }
         }
 
 
@@ -153,6 +174,27 @@ namespace GradualSeasons
             return !SeasonTileLayer.LooksSame(this.Pixels[y * this.Width + x], this.Vanilla[y * this.VanillaWidth + x]);
         }
 
+        /// <summary>Get the share of the game's own part of the image that a mod changed (counting the pixels that show anything; not an area a mod added to make it bigger).</summary>
+        public float GetChangedShare()
+        {
+            int bottom = Math.Min(this.Height, this.VanillaHeight);
+            int right = Math.Min(this.Width, this.VanillaWidth);
+            int solid = 0;
+            int changed = 0;
+            for (int y = 0; y < bottom; y++)
+            {
+                for (int x = 0; x < right; x++)
+                {
+                    if (this.Pixels[y * this.Width + x].A == 0 && this.Vanilla[y * this.VanillaWidth + x].A == 0)
+                        continue;
+                    solid++;
+                    if (this.IsChanged(x, y))
+                        changed++;
+                }
+            }
+            return solid > 0 ? changed / (float)solid : 0f;
+        }
+
         /// <summary>Get the share of a square area's pixels that a mod changed (counting the pixels that show anything).</summary>
         /// <param name="left">The area's left pixel.</param>
         /// <param name="top">The area's top pixel.</param>
@@ -198,6 +240,9 @@ namespace GradualSeasons
         /// <summary>The share of a tile-sized area that must be changed in every remaining season for the change to count as covering every season, like a recolour (which changes most of each tile, over 70% in tests). Added details like a few fallen leaves on a roof change much less.</summary>
         internal const float BroadlyChangedShare = 0.5f;
 
+        /// <summary>The share of the game's own part of the other season's tile sheet a mod must change for it to count as a recolour of that season too (see <see cref="Find"/>).</summary>
+        internal const float RecolouredSheetShare = 0.75f;
+
         /// <summary>The share of a group of touching kept areas that must be snow or ice the other season doesn't have for the whole group to follow the season after all (see <see cref="Find"/>).</summary>
         internal const float SeasonalSnowShare = 0.5f;
 
@@ -218,6 +263,15 @@ namespace GradualSeasons
 
         /// <summary>How much more differently this season's art and the other season's draw a map tile than the game's own two versions do (leaving out snow and ice) for the other season's art to count as a different drawing (see <see cref="IsRedrawnUnlikeOtherSeason"/>).</summary>
         internal const float OtherDrawingMargin = 0.2f;
+
+        /// <summary>The average redrawn share (see <see cref="GetRedrawnShare"/>) a group of touching kept map tiles must reach to stay kept. Under it, this season's art only dotted the game's art with small details (SVE's fallen leaves on its fall roofs average about 0.1), which follow the season; buildings redrawn for one season (Elle's Town Buildings) average about 0.5.</summary>
+        internal const float AddedDetailShare = 0.25f;
+
+        /// <summary>The fewest touching tiles a group needs to count as small details spread over a whole roof or wall (see <see cref="AddedDetailShare"/>).</summary>
+        internal const int MinDetailTiles = 6;
+
+        /// <summary>The share of a group's visible pixels another mod may change for it to count as small details (see <see cref="AddedDetailShare"/>); a recolour changes nearly all of them.</summary>
+        internal const float MaxDetailPixelShare = 0.35f;
 
         /// <summary>The most map tiles in a group of tiles closed in by kept tiles that are kept along with them (see <see cref="KeepEnclosedTiles"/>). A bigger area is more likely a separate piece of art.</summary>
         internal const int MaxEnclosedTiles = 12;
@@ -298,6 +352,13 @@ namespace GradualSeasons
             int[] snowInBlock = new int[blockColumns * blockRows];
             int[] candidates = new int[TileSize * TileSize];
             TileScratch? scratch = mapTiles ? new TileScratch() : null;
+
+            // a recolour that covers the other season's tile sheet too (nearly all of the game's own part is changed, unlike an
+            // expansion that changes one area of every season) leaves the tiles it doesn't change there as the game's own on purpose, so
+            // a tile it changed for this season only follows the season like the rest (like Earthy Recolour's winter snow and rock,
+            // whose spring versions it leaves alone), instead of a whole map waiting for day 1
+            // (worked out the first time a tile needs it: most tile sheets have nothing to keep)
+            bool? otherRecoloured = mapTiles ? null : false;
             for (int top = 0; top < rows; top += TileSize)
             {
                 for (int left = 0; left < columns; left += TileSize)
@@ -356,6 +417,9 @@ namespace GradualSeasons
                     }
                     if (everySeason)
                         continue;
+                    otherRecoloured ??= other.GetChangedShare() >= RecolouredSheetShare;
+                    if (otherRecoloured.Value)
+                        continue;
 
                     keep ??= new bool[current.Width * current.Height];
                     int snow = 0;
@@ -410,6 +474,13 @@ namespace GradualSeasons
                     }
                 }
             }
+
+            // on a map tile sheet, a group of touching kept tiles that this season's art only dotted with small details (like the
+            // fallen leaves SVE paints on every roof in its fall town) follows the season after all: those details belong to the
+            // season's own art, and keeping them would leave squares and specks of the old season on the roofs as the snow comes,
+            // while a building redrawn for this season only (like Elle's Town Buildings) is redrawn through most of its tiles
+            if (scratch != null)
+                ForgetAddedDetails(keep, keptBlock, redrawnBlock, keptInBlock, snowInBlock, current, blockColumns, blockRows, rows, columns, scratch);
 
             // groups of touching areas that are mostly snow or ice follow the season after all (but not tiles redrawn beyond their
             // snow, like a retextured building with its own snowy roof: what's under the snow in the other season's art is another
@@ -476,6 +547,105 @@ namespace GradualSeasons
                     count++;
             }
             return count > 0 ? new KeptPixels(keep, current.Width, current.Height, count) : null;
+        }
+
+        /// <summary>Stop keeping each group of touching kept tiles that this season's art only dotted with small details (see <see cref="AddedDetailShare"/>).</summary>
+        /// <param name="keep">Which pixels are kept, updated in place.</param>
+        /// <param name="keptBlock">Which tile-sized areas have kept pixels, updated in place.</param>
+        /// <param name="redrawnBlock">Which tile-sized areas are redrawn beyond their snow, updated in place.</param>
+        /// <param name="keptInBlock">The kept pixel count per area, updated in place.</param>
+        /// <param name="snowInBlock">The kept snow pixel count per area, updated in place.</param>
+        /// <param name="current">This season's version.</param>
+        /// <param name="blockColumns">The number of area columns.</param>
+        /// <param name="blockRows">The number of area rows.</param>
+        /// <param name="rows">The pixel rows checked.</param>
+        /// <param name="columns">The pixel columns checked.</param>
+        /// <param name="scratch">Reusable buffers.</param>
+        private static void ForgetAddedDetails(bool[] keep, bool[] keptBlock, bool[] redrawnBlock, int[] keptInBlock, int[] snowInBlock, SeasonArt current, int blockColumns, int blockRows, int rows, int columns, TileScratch scratch)
+        {
+            bool[] seen = new bool[keptBlock.Length];
+            System.Collections.Generic.List<int> group = new();
+            System.Collections.Generic.Stack<int> pending = new();
+            for (int start = 0; start < keptBlock.Length; start++)
+            {
+                if (!keptBlock[start] || seen[start])
+                    continue;
+
+                group.Clear();
+                seen[start] = true;
+                pending.Push(start);
+                float total = 0f;
+                int scored = 0;
+                int visiblePixels = 0;
+                int keptPixels = 0;
+                int wintryPixels = 0;
+                while (pending.Count > 0)
+                {
+                    int block = pending.Pop();
+                    group.Add(block);
+                    int blockX = block % blockColumns;
+                    int blockY = block / blockColumns;
+                    int left = blockX * TileSize;
+                    int top = blockY * TileSize;
+                    for (int y = top; y < Math.Min(top + TileSize, rows); y++)
+                    {
+                        for (int x = left; x < Math.Min(left + TileSize, columns); x++)
+                        {
+                            int index = y * current.Width + x;
+                            if (current.Pixels[index].A == 0)
+                                continue;
+                            visiblePixels++;
+                            if (!keep[index] || !current.IsChanged(x, y))
+                                continue; // (only what the other mod changed: leaves on a white roof aren't snow)
+                            keptPixels++;
+                            if (LooksWintry(current.Pixels[index]))
+                                wintryPixels++;
+                        }
+                    }
+                    if (ContainsTile(current, left, top))
+                    {
+                        float share = GetRedrawnShare(current, left, top, scratch, out int visible);
+                        if (visible >= MinVisiblePixels)
+                        {
+                            total += share;
+                            scored++;
+                        }
+                    }
+                    for (int dy = -1; dy <= 1; dy++)
+                    {
+                        for (int dx = -1; dx <= 1; dx++)
+                        {
+                            int nx = blockX + dx;
+                            int ny = blockY + dy;
+                            if (nx < 0 || ny < 0 || nx >= blockColumns || ny >= blockRows)
+                                continue;
+                            int neighbour = ny * blockColumns + nx;
+                            if (keptBlock[neighbour] && !seen[neighbour])
+                            {
+                                seen[neighbour] = true;
+                                pending.Push(neighbour);
+                            }
+                        }
+                    }
+                }
+
+                // (a winter look another mod gives the buildings, like Elle's Seasonal Vanilla Buildings, is left to the snow rules)
+                // (a small piece, like a seasonal board on a tile or two, is kept; so is a recolour, which changes most pixels)
+                if (group.Count < MinDetailTiles || scored == 0 || total / scored >= AddedDetailShare
+                    || keptPixels >= visiblePixels * MaxDetailPixelShare || wintryPixels >= keptPixels * SeasonalSnowShare)
+                    continue;
+                foreach (int block in group)
+                {
+                    int left = block % blockColumns * TileSize;
+                    int top = block / blockColumns * TileSize;
+                    for (int y = top; y < Math.Min(top + TileSize, rows); y++)
+                        Array.Clear(keep, y * current.Width + left, Math.Min(TileSize, columns - left));
+                    keptBlock[block] = false;
+                    redrawnBlock[block] = false;
+                    keptInBlock[block] = 0;
+                    snowInBlock[block] = 0;
+                }
+            }
         }
 
         /// <summary>Get how much of a 16x16 tile doesn't follow a colour swap of the game's own art there: the share of its visible pixels whose colour isn't the most common one among the pixels that have the same colour in the game's version.</summary>

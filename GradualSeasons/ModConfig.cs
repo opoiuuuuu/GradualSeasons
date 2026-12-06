@@ -50,6 +50,9 @@ namespace GradualSeasons
         /// <summary>Whether snow can still fall in the first days of spring: light flurries on dry days, and the odd late cold snap turning rain into a snow day (that part also needs <see cref="WeatherThawAndColdSnaps"/>). Off: no snow falls in spring, while the last snow on the ground still melts away gradually.</summary>
         public bool EnableSpringSnowfall { get; set; } = true;
 
+        /// <summary>Whether winter lingers into a new save's first spring too, like every later spring. Off (the default): a new game starts in spring with no winter before it, so its first days have no leftover snow or cold snaps.</summary>
+        public bool WinterInFirstSpring { get; set; }
+
         /// <summary>Whether storms may build in late spring and early fall and calm in late summer (needs <see cref="EnableWeatherChanges"/>).</summary>
         public bool WeatherStorms { get; set; } = true;
 
@@ -137,6 +140,9 @@ namespace GradualSeasons
         /// <summary>A key that hides the mod's changes to the map, the ground details and the particles while it's held, to compare with the plain game (unset by default). Trees and roof snow stay as they are.</summary>
         public KeybindList HideChangesKey { get; set; } = new();
 
+        /// <summary>A key that checks the place you're in for snow that stops in a straight line along the tile grid (like <c>gs_find_lines</c>): it marks the spots, says what it found, and saves a report to paste into a bug report (unset by default).</summary>
+        public KeybindList FindLinesKey { get; set; } = new();
+
         /// <summary>A multiplier for every transition chance and particle count (0 = off, 1 = normal, 2 = double).</summary>
         public float Strength { get; set; } = 1.0f;
 
@@ -223,12 +229,13 @@ namespace GradualSeasons
             this.BareGround = bareGround;
 
             // (missing or broken values from config.json)
-            if (this.RampDaysByChange is null || this.LingerDaysByChange is null || this.SkipLocations is null || this.HideChangesKey is null)
+            if (this.RampDaysByChange is null || this.LingerDaysByChange is null || this.SkipLocations is null || this.HideChangesKey is null || this.FindLinesKey is null)
                 changed = true;
             this.RampDaysByChange ??= new();
             this.LingerDaysByChange ??= new();
             this.SkipLocations ??= string.Empty;
             this.HideChangesKey ??= new();
+            this.FindLinesKey ??= new();
 
             this.RampDays = rampDays;
             this.LingerDays = lingerDays;

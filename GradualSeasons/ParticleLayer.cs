@@ -196,8 +196,8 @@ namespace GradualSeasons
         /// <param name="config">The mod settings.</param>
         /// <param name="location">The current location (outdoors, in the valley).</param>
         /// <param name="enabled">Whether particles are wanted at all; if not, any visible particles fade out.</param>
-        /// <param name="treeShare">How wooded the area on screen is, from 0 to 1 (fewer leaves and petals where there are few trees).</param>
-        public void Draw(SpriteBatch spriteBatch, Texture2D texture, in TransitionInfo info, ModConfig config, GameLocation location, bool enabled, float treeShare = 1f)
+        /// <param name="ground">Gets how wooded the area on screen is (fewer leaves and petals where there are few trees), or <c>null</c> to count it as all trees.</param>
+        public void Draw(SpriteBatch spriteBatch, Texture2D texture, in TransitionInfo info, ModConfig config, GameLocation location, bool enabled, GroundLayer? ground = null)
         {
             ScreenState state = this.Screens.Value;
             this.Prepare(state, config.MaxParticles);
@@ -215,7 +215,9 @@ namespace GradualSeasons
 
             // what should be visible
             VanillaWeather weather = VanillaWeather.For(location);
-            ParticleTargets targets = enabled ? ComputeTargets(info, config, weather, treeShare) : default;
+            ParticleTargets targets = enabled ? ComputeTargets(info, config, weather) : default;
+            if (ground != null && targets.Leaves + targets.Petals > 0)
+                targets = ComputeTargets(info, config, weather, ground.GetTreeShareOnScreen(location)); // (only when leaves or petals fall: it scans the map once a day)
             state.Targets = targets;
             if (targets.Leaves > 0)
                 state.LeafPalette = targets.LeafPalette;
@@ -260,8 +262,6 @@ namespace GradualSeasons
 
             state.LayerAlpha = MathF.Min(1f, state.LayerAlpha + deltaTime / LayerFadeSeconds);
             state.Clock += deltaTime;
-            if (state.Clock > 3600f)
-                state.Clock -= 3600f;
 
             // (no tint: the game's own lighting darkens the particles at dusk, at night and in the rain, since they're drawn with its weather)
             StepContext context = new(spriteBatch, texture, state, deltaTime, cameraX, cameraY, width, height, GetWind(state.Clock), Color.White);
@@ -708,10 +708,10 @@ namespace GradualSeasons
 
         /// <summary>Get the gentle, gusting wind speed in pixels per second (negative blows left, like vanilla's wind).</summary>
         /// <param name="clock">The screen's particle clock in seconds.</param>
-        private static float GetWind(float clock)
+        private static float GetWind(double clock)
         {
-            float gust = MathF.Sin(clock * 0.23f) * (0.6f + 0.4f * MathF.Sin(clock * 0.71f + 1.3f));
-            return -12f + 9f * gust;
+            double gust = Math.Sin(clock * 0.23) * (0.6 + 0.4 * Math.Sin(clock * 0.71 + 1.3));
+            return (float)(-12.0 + 9.0 * gust);
         }
 
         /// <summary>Wrap a value into the range [min, min + span).</summary>
@@ -832,8 +832,8 @@ namespace GradualSeasons
             /// <summary>The whole layer's fade-in amount, from 0 to 1.</summary>
             public float LayerAlpha;
 
-            /// <summary>Seconds of particle time, used for the wind.</summary>
-            public float Clock;
+            /// <summary>Seconds of particle time, used for the wind (a double, so it never needs to start over and jolt the wind).</summary>
+            public double Clock;
 
             /// <summary>How many particles were alive after the last frame.</summary>
             public int ActiveCount;

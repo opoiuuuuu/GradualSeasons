@@ -1,0 +1,10 @@
+{
+  "Name": "Gradual Seasons test dump (temporary)",
+  "Author": "temporary",
+  "Version": "1.0.0",
+  "Description": "Temporary test tool: steps a throwaway save copy through real nights, saves copies of the seasonal tile sheets and takes map screenshots. Remove after use.",
+  "UniqueID": "temporary.GradualSeasonsDump",
+  "EntryDll": "GSDump.dll",
+  "MinimumApiVersion": "4.0.0",
+  "UpdateKeys": []
+}

@@ -130,6 +130,12 @@ namespace GradualSeasons
         /// <summary>Writes messages to the SMAPI log.</summary>
         private readonly IMonitor Monitor;
 
+        /// <summary>The most time to spend reading tile sheets' leafy tiles in one frame, in milliseconds (each sheet is read back from the graphics card, so arriving in a big place would otherwise stall on one long frame).</summary>
+        private const double LeafyReadBudgetMs = 4;
+
+        /// <summary>The tick tile sheets' leafy tiles were last read on (see <see cref="ReadLeafySheets"/>).</summary>
+        private int LeafyReadTick = -1;
+
 
         /*********
         ** Public methods
@@ -148,25 +154,28 @@ namespace GradualSeasons
             this.Generation++;
         }
 
-        /// <summary>Forget which map tiles are leafy if another mod changed one of those tile sheets.</summary>
+        /// <summary>Forget which map tiles are leafy in the tile sheets another mod changed.</summary>
         /// <param name="names">The asset names that were reloaded.</param>
         public void OnAssetsInvalidated(IEnumerable<IAssetName> names)
         {
             if (this.LeafyTiles.Count == 0)
                 return;
 
+            // forget only the reloaded sheets (reading the others back from the graphics card again would make arriving stutter)
+            List<string>? changed = null;
             foreach (IAssetName name in names)
             {
                 foreach (string key in this.LeafyTiles.Keys)
                 {
                     if (name.IsEquivalentTo(key))
-                    {
-                        this.LeafyTiles.Clear();
-                        this.Generation++; // every screen rebuilds its tile data
-                        return;
-                    }
+                        (changed ??= new List<string>()).Add(key);
                 }
             }
+            if (changed is null)
+                return;
+            foreach (string key in changed)
+                this.LeafyTiles.Remove(key);
+            this.Generation++; // every screen rebuilds its tile data
         }
 
         /// <summary>Stop drawing on the current screen. The next drawn frame starts fresh at the target coverage.</summary>
@@ -564,16 +573,54 @@ namespace GradualSeasons
             string key = location.NameOrUniqueName ?? string.Empty;
             if (!state.Caches.TryGetValue(key, out cache) || !cache.IsFor(location, map, dateKey))
             {
+                // (until its tile sheets are read nothing is drawn: a few frames, while the screen is still dark after the warp)
+                if (!this.ReadLeafySheets(map))
+                    return null;
+
                 if (state.Caches.Count >= MaxCachedLocations)
                     state.Caches.Clear();
 
+                System.Diagnostics.Stopwatch timer = System.Diagnostics.Stopwatch.StartNew();
                 cache = GroundCache.Build(location, map, dateKey, this.GetLeafyTiles);
                 state.Caches[key] = cache;
-                this.Monitor.Log($"Ground cover for {key}: trees and bushes bring {GetAverageCover(cache.TreeCover, cache.Flags, cache.Width, 0, 0, cache.Width - 1, cache.Height - 1):P0} of the usual fallen leaves and petals to the open ground on average ({cache.LeafyMapTiles} leafy tiles drawn into the map).", LogLevel.Trace);
+                this.Monitor.Log($"Ground cover for {key}: trees and bushes bring {GetAverageCover(cache.TreeCover, cache.Flags, cache.Width, 0, 0, cache.Width - 1, cache.Height - 1):P0} of the usual fallen leaves and petals to the open ground on average ({cache.LeafyMapTiles} leafy tiles drawn into the map), in {timer.Elapsed.TotalMilliseconds:0.0} ms.", LogLevel.Trace);
             }
 
             state.Cache = cache;
             return cache;
+        }
+
+        /// <summary>Read the leafy tiles of the map's tile sheets that aren't read yet, as many as fit in <see cref="LeafyReadBudgetMs"/> each frame.</summary>
+        /// <param name="map">The location's map.</param>
+        /// <returns>Whether all of them are read.</returns>
+        private bool ReadLeafySheets(Map map)
+        {
+            System.Diagnostics.Stopwatch? timer = null;
+            foreach (TileSheet sheet in GroundCache.GetLeafLayerSheets(map))
+            {
+                string? path = GetLeafyPath(sheet);
+                if (path is null || this.LeafyTiles.ContainsKey(path))
+                    continue;
+                if (timer is null)
+                {
+                    if (this.LeafyReadTick == Game1.ticks)
+                        return false; // (once a frame, though both the ground cover and the particles ask)
+                    this.LeafyReadTick = Game1.ticks;
+                    timer = System.Diagnostics.Stopwatch.StartNew();
+                }
+                else if (timer.Elapsed.TotalMilliseconds >= LeafyReadBudgetMs)
+                    return false;
+                this.GetLeafyTiles(sheet);
+            }
+            return true;
+        }
+
+        /// <summary>Get the asset name of the image a tile sheet's leafy tiles are judged by: its summer image, when the leaves are green (the same image if the sheet doesn't change with the seasons), or <c>null</c> if it has none.</summary>
+        /// <param name="sheet">The tile sheet.</param>
+        private static string? GetLeafyPath(TileSheet sheet)
+        {
+            string source = sheet.ImageSource;
+            return string.IsNullOrWhiteSpace(source) ? null : GameLocation.GetSeasonalTilesheetName(source, "summer");
         }
 
         /// <summary>Get which tiles of a map tile sheet are mostly leaves, judged by the sheet's summer image (read once, then reused).</summary>
@@ -581,12 +628,10 @@ namespace GradualSeasons
         /// <returns>A flag for each tile index, or <c>null</c> if the image can't be read.</returns>
         private bool[]? GetLeafyTiles(TileSheet sheet)
         {
-            string source = sheet.ImageSource;
-            if (string.IsNullOrWhiteSpace(source))
+            string? path = GetLeafyPath(sheet);
+            if (path is null)
                 return null;
-
-            // judge by the summer image, when the leaves are green (it's the same image if the sheet doesn't change with the seasons)
-            string path = GameLocation.GetSeasonalTilesheetName(source, "summer");
+            string source = sheet.ImageSource;
             if (this.LeafyTiles.TryGetValue(path, out bool[]? leafy))
                 return leafy;
 
@@ -909,9 +954,7 @@ namespace GradualSeasons
                 int found = 0;
                 foreach (Layer layer in map.Layers)
                 {
-                    // tree tops and bushes, not the ground (grass on the Back layer is green too)
-                    string id = layer.Id ?? string.Empty;
-                    if (!id.StartsWith("Buildings", StringComparison.OrdinalIgnoreCase) && !id.StartsWith("Front", StringComparison.OrdinalIgnoreCase) && !id.StartsWith("AlwaysFront", StringComparison.OrdinalIgnoreCase))
+                    if (!IsLeafLayer(layer))
                         continue;
 
                     int layerWidth = Math.Min(width, layer.LayerWidth);
@@ -938,6 +981,35 @@ namespace GradualSeasons
                     }
                 }
                 return found;
+            }
+
+            /// <summary>Get the tile sheets a map draws its trees, bushes and hedges with (the ones used on the layers above the ground, see <see cref="IsLeafLayer"/>).</summary>
+            /// <param name="map">The map.</param>
+            internal static HashSet<TileSheet> GetLeafLayerSheets(Map map)
+            {
+                HashSet<TileSheet> sheets = new();
+                foreach (Layer layer in map.Layers)
+                {
+                    if (!IsLeafLayer(layer))
+                        continue;
+                    for (int y = 0; y < layer.LayerHeight; y++)
+                    {
+                        for (int x = 0; x < layer.LayerWidth; x++)
+                        {
+                            if (layer.Tiles[x, y]?.TileSheet is TileSheet sheet)
+                                sheets.Add(sheet);
+                        }
+                    }
+                }
+                return sheets;
+            }
+
+            /// <summary>Get whether a map layer can have tree tops and bushes on it (not the ground: grass on the Back layer is green too).</summary>
+            /// <param name="layer">The map layer.</param>
+            private static bool IsLeafLayer(Layer layer)
+            {
+                string id = layer.Id ?? string.Empty;
+                return id.StartsWith("Buildings", StringComparison.OrdinalIgnoreCase) || id.StartsWith("Front", StringComparison.OrdinalIgnoreCase) || id.StartsWith("AlwaysFront", StringComparison.OrdinalIgnoreCase);
             }
         }
 

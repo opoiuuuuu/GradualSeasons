@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Text;
 using Microsoft.Xna.Framework.Graphics;
 using StardewModdingAPI;
@@ -48,6 +49,24 @@ namespace GradualSeasons
 
         /// <summary>The key the snow paths are saved under in the save file.</summary>
         private const string SnowPathsKey = "snow-paths";
+
+        /// <summary>The most time to spend preparing the day's map changes while the day loads (see <see cref="WarmUpMaps"/>).</summary>
+        private const int WarmUpBudgetMs = 1500;
+
+        /// <summary>The places the player has walked into this session, whose maps the game has made its own changes to (some it only makes on the first visit, like the movie theater in town; see <see cref="WarmUpMaps"/>).</summary>
+        private readonly HashSet<string> EnteredPlaces = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>How long the <c>gs_find_lines</c> check works each tick, in milliseconds (so the game keeps running smoothly while it works).</summary>
+        private const double LineCheckBudgetMs = 4;
+
+        /// <summary>The <c>gs_find_lines</c> check in progress, or <c>null</c>.</summary>
+        private LineCheck? PendingLineCheck;
+
+        /// <summary>Whether the first-spring question was handled this session (see <see cref="AskAboutFirstSpring"/>).</summary>
+        private bool AskedAboutFirstSpring;
+
+        /// <summary>The straight lines and squares <c>gs_find_lines</c> last found, where, and until which tick they're marked.</summary>
+        private (GameLocation Location, List<(bool Vertical, int X, int Y, int Length)> Lines, List<Microsoft.Xna.Framework.Point> Squares, int Until)? LineMarks;
 
         /// <summary>The place each split-screen player is in (see <see cref="IsInPlaceOfEarlierScreen"/>).</summary>
         private readonly PerScreen<GameLocation?> ScreenPlaces = new();
@@ -109,6 +128,7 @@ namespace GradualSeasons
             this.SkippedLocations = this.Config.GetSkippedLocations();
             this.Nudger = new WeatherNudger(this.Monitor);
             this.Blender = new TextureBlender(helper, this.Monitor);
+            TextureUpload.Monitor = this.Monitor;
             this.Tiles = new SeasonTileLayer(this.Monitor);
             this.Ground = new GroundLayer(this.Monitor);
 
@@ -120,6 +140,7 @@ namespace GradualSeasons
             helper.Events.World.BuildingListChanged += this.OnBuildingListChanged;
             helper.Events.GameLoop.OneSecondUpdateTicked += this.OnOneSecondUpdateTicked;
             helper.Events.GameLoop.UpdateTicked += this.OnUpdateTicked;
+            helper.Events.Player.Warped += (_, e) => this.EnteredPlaces.Add(e.NewLocation.NameOrUniqueName);
             helper.Events.GameLoop.ReturnedToTitle += this.OnReturnedToTitle;
             helper.Events.Display.RenderedWorld += this.OnRenderedWorld;
             helper.Events.Display.RenderedStep += this.OnRenderedStep;
@@ -136,6 +157,11 @@ namespace GradualSeasons
                 "gs_preview",
                 "Shows another date's transition particles and ground cover right now (cosmetic only; nothing is saved).\n\nUsage: gs_preview <season> <day>\n- season: spring, summer, fall or winter\n- day: 1 to 28\nExample: gs_preview fall 26\n\nUsage: gs_preview off\nStops the preview.",
                 this.OnPreviewCommand
+            );
+            helper.ConsoleCommands.Add(
+                "gs_find_lines",
+                "Looks over the whole map of the place you're in for spots where the snow coming or going stops in a straight line along the tile grid (like a square of snow left in the thaw), marks them in red (lines) and yellow (single squares) for 30 seconds, and lists their tile positions. It works a little each frame, so you can keep playing. Add 'all' to check every outdoor place in the game instead, including other mods' towns and areas.\n\nUsage: gs_find_lines [all] [tiles]\n- all: check every outdoor place, not just this one.\n- tiles: the fewest tiles in a row for a line to count (default 1).",
+                this.OnFindLinesCommand
             );
         }
 
@@ -230,6 +256,9 @@ namespace GradualSeasons
         /// <inheritdoc cref="IGameLoopEvents.DayStarted"/>
         private void OnDayStarted(object? sender, DayStartedEventArgs e)
         {
+            this.PendingLineCheck = null; // (a check started yesterday would mix two days)
+            if (Game1.currentLocation != null)
+                this.EnteredPlaces.Add(Game1.currentLocation.NameOrUniqueName);
             try
             {
                 this.LoggedDrawError = false;
@@ -246,6 +275,57 @@ namespace GradualSeasons
             {
                 this.Monitor.Log($"Error while checking tomorrow's weather (the forecast was left unchanged). Technical details:\n{ex}", LogLevel.Error);
             }
+
+            try
+            {
+                this.WarmUpMaps();
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"Couldn't prepare today's map changes ahead of time, so they're worked out when you arrive in each place instead. Technical details:\n{ex}", LogLevel.Trace);
+            }
+        }
+
+        /// <summary>Work out the map changes of the outdoor places while the game is still loading the day (see <see cref="SeasonTileLayer.WarmUp"/>), so the first arrival in each place doesn't stutter. The places people visit most go first, and it stops after <see cref="WarmUpBudgetMs"/>; the rest are worked out on arrival as before.</summary>
+        private void WarmUpMaps()
+        {
+            if (!this.Config.EnableMapChanges || !Context.IsWorldReady)
+                return;
+
+            List<GameLocation> places = new();
+            void Add(GameLocation? place)
+            {
+                if (place != null && place.IsOutdoors && !places.Contains(place))
+                    places.Add(place);
+            }
+            Add(Game1.currentLocation);
+            Add(Game1.getFarm());
+            foreach (string name in new[] { "Town", "BusStop", "Forest", "Mountain", "Beach", "Backwoods", "Railroad" })
+                Add(Game1.getLocationFromName(name));
+            // (only the places people go most: each other place's own tile sheets would be held in memory all day just in case)
+
+            System.Diagnostics.Stopwatch timer = System.Diagnostics.Stopwatch.StartNew();
+            long allocated = GC.GetTotalAllocatedBytes();
+            int done = 0;
+            foreach (GameLocation place in places)
+            {
+                if (timer.ElapsedMilliseconds > WarmUpBudgetMs)
+                    break;
+                if (place is Summit || SeasonLock.KeepsOwnSeason(place) || (!this.Config.EnableFarmChanges && place.IsFarm)
+                    || (this.SkippedLocations.Count > 0 && (this.SkippedLocations.Contains(place.NameOrUniqueName) || this.SkippedLocations.Contains(place.Name))))
+                    continue;
+
+                SeasonTileTarget target = this.GetTileTarget(place, enabled: true);
+                if (!target.Active)
+                    continue;
+                this.Tiles.WarmUp(place, target, mapReady: this.EnteredPlaces.Contains(place.NameOrUniqueName));
+                done++;
+            }
+            if (done > 0)
+                this.Tiles.WarmUpScreen();
+            long readMb = (GC.GetTotalAllocatedBytes() - allocated) / (1024 * 1024);
+            if (done > 0)
+                this.Monitor.Log($"Prepared today's map changes for {done} of {places.Count} outdoor places in {timer.ElapsedMilliseconds} ms ({readMb} MB read).", LogLevel.Trace);
         }
 
         /// <inheritdoc cref="IGameLoopEvents.OneSecondUpdateTicked"/>
@@ -260,6 +340,7 @@ namespace GradualSeasons
                     this.RefreshDates(force: false);
                     if (before.HasValue && before.Value != Game1.season)
                         this.RefreshSeasonalWorld();
+                    this.Blender.ReloadSkipped();
                 }
             }
             catch (Exception ex)
@@ -271,6 +352,11 @@ namespace GradualSeasons
         /// <inheritdoc cref="IGameLoopEvents.UpdateTicked"/>
         private void OnUpdateTicked(object? sender, UpdateTickedEventArgs e)
         {
+            if (!this.AskedAboutFirstSpring && Context.IsPlayerFree)
+                this.AskAboutFirstSpring();
+            if (Context.IsPlayerFree && this.Config.FindLinesKey.JustPressed())
+                this.StartLineCheck(everywhere: false, minLength: 1, fromKey: true);
+            this.ContinueLineCheck();
             if ((!this.Config.EnableFootprints && !this.Config.EnableSnowPaths) || !Context.IsWorldReady)
                 return;
 
@@ -300,19 +386,9 @@ namespace GradualSeasons
             }
         }
 
-        /// <summary>Get the colour of the ground at a spot if it's open snow a path can be worn into: snow on the map (see <see cref="SeasonTileLayer.TryGetSnowyGround"/>), not a floor or tilled soil the player made, and not where a building is drawn.</summary>
-        /// <param name="location">The location.</param>
-        /// <param name="target">What the map shows.</param>
-        /// <param name="buildingAreas">The tiles each building in the location is drawn over (see <see cref="GetBuildingAreas"/>).</param>
-        /// <param name="pixelX">The X position, in game pixels.</param>
-        /// <param name="pixelY">The Y position, in game pixels.</param>
-        /// <param name="snow">The snow's colour there, if it's open snow.</param>
-        /// <remarks>The game draws floors and some buildings' ground art (like a foundation) before the paths, so the paths leave those tiles alone instead of covering them.</remarks>
-        private bool TryGetOpenSnow(GameLocation location, in SeasonTileTarget target, List<Microsoft.Xna.Framework.Rectangle> buildingAreas, int pixelX, int pixelY, out Microsoft.Xna.Framework.Color snow)
+        /// <summary>Get whether a map tile is open ground a path can be worn into: not a floor or tilled soil the player made, and not where a building is drawn (the game draws floors and some buildings' ground art, like a foundation, before the paths, so the paths leave those tiles alone).</summary>
+        private static bool IsOpenForPaths(GameLocation location, List<Microsoft.Xna.Framework.Rectangle> buildingAreas, int tileX, int tileY)
         {
-            snow = default;
-            int tileX = (int)MathF.Floor(pixelX / 16f);
-            int tileY = (int)MathF.Floor(pixelY / 16f);
             if (location.terrainFeatures.TryGetValue(new Microsoft.Xna.Framework.Vector2(tileX, tileY), out TerrainFeature? feature) && feature is Flooring or HoeDirt)
                 return false;
             foreach (Microsoft.Xna.Framework.Rectangle area in buildingAreas)
@@ -320,7 +396,7 @@ namespace GradualSeasons
                 if (area.Contains(tileX, tileY))
                     return false;
             }
-            return this.Tiles.TryGetSnowyGround(location, target, pixelX, pixelY, out snow);
+            return true;
         }
 
         /// <summary>Get the tiles each building in a location is drawn over, the same area the game uses to decide which buildings' ground art to draw.</summary>
@@ -401,6 +477,9 @@ namespace GradualSeasons
         /// <inheritdoc cref="IGameLoopEvents.ReturnedToTitle"/>
         private void OnReturnedToTitle(object? sender, ReturnedToTitleEventArgs e)
         {
+            this.PendingLineCheck = null;
+            this.EnteredPlaces.Clear();
+            this.AskedAboutFirstSpring = false;
             try
             {
                 this.Footprints.ResetAll();
@@ -427,6 +506,288 @@ namespace GradualSeasons
         private void OnRenderedWorld(object? sender, RenderedWorldEventArgs e)
         {
             this.Tiles.EndWorldDraw();
+
+            // the straight lines gs_find_lines found here
+            if (this.LineMarks is { } marks && ReferenceEquals(marks.Location, Game1.currentLocation) && Game1.ticks < marks.Until)
+            {
+                Texture2D pixel = Game1.staminaRect;
+                int size = Game1.tileSize;
+                int left = Game1.viewport.X;
+                int top = Game1.viewport.Y;
+                foreach ((bool vertical, int x, int y, int length) in marks.Lines)
+                {
+                    e.SpriteBatch.Draw(pixel, vertical
+                        ? new Microsoft.Xna.Framework.Rectangle(x * size - left - 3, y * size - top, 6, length * size)
+                        : new Microsoft.Xna.Framework.Rectangle(x * size - left, y * size - top - 3, length * size, 6), Microsoft.Xna.Framework.Color.Red);
+                }
+                foreach (Microsoft.Xna.Framework.Point tile in marks.Squares)
+                {
+                    int x = tile.X * size - left;
+                    int y = tile.Y * size - top;
+                    e.SpriteBatch.Draw(pixel, new Microsoft.Xna.Framework.Rectangle(x, y, size, 4), Microsoft.Xna.Framework.Color.Yellow);
+                    e.SpriteBatch.Draw(pixel, new Microsoft.Xna.Framework.Rectangle(x, y + size - 4, size, 4), Microsoft.Xna.Framework.Color.Yellow);
+                    e.SpriteBatch.Draw(pixel, new Microsoft.Xna.Framework.Rectangle(x, y, 4, size), Microsoft.Xna.Framework.Color.Yellow);
+                    e.SpriteBatch.Draw(pixel, new Microsoft.Xna.Framework.Rectangle(x + size - 4, y, 4, size), Microsoft.Xna.Framework.Color.Yellow);
+                }
+            }
+        }
+
+        /// <summary>Find and mark where the season change stops in a straight line along the tile grid in the current place (see <see cref="SeasonTileLayer.StartLineSearch"/>).</summary>
+        private void OnFindLinesCommand(string command, string[] args)
+        {
+            bool everywhere = args.Length > 0 && args[0].Equals("all", StringComparison.OrdinalIgnoreCase);
+            string[] rest = everywhere ? args.Skip(1).ToArray() : args;
+            this.StartLineCheck(everywhere, rest.Length > 0 && int.TryParse(rest[0], out int tiles) && tiles > 0 ? tiles : 1, fromKey: false);
+        }
+
+        /// <summary>Start checking for snow that stops in a straight line along the tile grid, in the place you're in or every outdoor place (see <see cref="ContinueLineCheck"/>).</summary>
+        /// <param name="everywhere">Whether to check every outdoor place.</param>
+        /// <param name="minLength">The fewest tiles in a row for a line to count.</param>
+        /// <param name="fromKey">Whether the player pressed the key (see <see cref="ModConfig.FindLinesKey"/>), so the result is shown on screen too.</param>
+        private void StartLineCheck(bool everywhere, int minLength, bool fromKey)
+        {
+            try
+            {
+                GameLocation? location = Game1.currentLocation;
+                if (!Context.IsWorldReady || location is null)
+                {
+                    this.Monitor.Log("Load a save first.", LogLevel.Info);
+                    return;
+                }
+                if (this.PendingLineCheck != null)
+                {
+                    this.Tell("Still checking for straight snow lines; the result shows when it's done.", fromKey);
+                    return;
+                }
+
+                LineCheck check = new(everywhere, minLength, fromKey);
+                if (everywhere)
+                {
+                    // every outdoor place, including other mods' towns and areas
+                    foreach (GameLocation place in Game1.locations.Where(place => place.IsOutdoors).OrderBy(place => place.NameOrUniqueName, StringComparer.OrdinalIgnoreCase))
+                        check.Places.Enqueue(place);
+                    this.Tell($"Checking {check.Places.Count} outdoor places for straight snow lines, a little each frame so you can keep playing. The results show here when it's done.", fromKey);
+                }
+                else
+                {
+                    string? why = this.GetLineCheckBlocker(location, out _);
+                    if (why != null)
+                    {
+                        this.Tell($"Nothing to check in {location.DisplayName}: {why}.", fromKey);
+                        return;
+                    }
+                    check.Places.Enqueue(location);
+                    if (fromKey)
+                        this.Tell($"Checking {location.DisplayName} for straight snow lines...", fromKey);
+                }
+                this.PendingLineCheck = check;
+            }
+            catch (Exception ex)
+            {
+                this.PendingLineCheck = null;
+                this.Monitor.Log($"Couldn't start the check for straight snow lines. Technical details:\n{ex}", LogLevel.Error);
+                this.Tell("Couldn't check for straight snow lines (the details are in the SMAPI log).", fromKey);
+            }
+        }
+
+        /// <summary>Get a count with its noun in the singular or plural, like "1 square" or "3 squares".</summary>
+        private static string Count(int count, string noun)
+        {
+            return $"{count} {noun}{(count == 1 ? "" : "s")}";
+        }
+
+        /// <summary>Say something about the line check in the SMAPI console, and on screen too if the player pressed the key.</summary>
+        private void Tell(string message, bool onScreen)
+        {
+            this.Monitor.Log(message, LogLevel.Info);
+            if (onScreen)
+                Game1.addHUDMessage(new HUDMessage(message));
+        }
+
+        /// <summary>Get why a place can't be checked for straight snow lines, if it can't.</summary>
+        /// <param name="location">The place.</param>
+        /// <param name="target">Receives what its map shows today.</param>
+        private string? GetLineCheckBlocker(GameLocation location, out SeasonTileTarget target)
+        {
+            string? blocker = this.GetDrawBlocker(location, inMapScreenshots: true);
+            target = this.GetTileTarget(location, this.Config.EnableMapChanges || this.PreviewActive);
+            if (blocker is null && target.Active && target.OverlaySeason != Season.Winter && location.GetSeason() != Season.Winter)
+                blocker = "no snow is coming or going here today (it only looks at snow)";
+            if (blocker != null || !target.Active)
+                return blocker ?? (this.Config.EnableMapChanges ? "the map isn't changing here today" : "map changes are turned off in the config");
+            return null;
+        }
+
+        /// <summary>Work on the <c>gs_find_lines</c> check for a few milliseconds, and report it when it's done. Call this every tick.</summary>
+        private void ContinueLineCheck()
+        {
+            LineCheck? check = this.PendingLineCheck;
+            if (check is null)
+                return;
+            if (!Context.IsWorldReady)
+            {
+                this.PendingLineCheck = null;
+                return;
+            }
+            try
+            {
+                this.ContinueLineCheck(check);
+            }
+            catch (Exception ex)
+            {
+                // (a check never stops the game: it just ends and says why)
+                this.PendingLineCheck = null;
+                this.Monitor.Log($"The check for straight snow lines stopped because of an error. Technical details:\n{ex}", LogLevel.Error);
+                this.Tell("The check for straight snow lines stopped because of an error (the details are in the SMAPI log).", check.FromKey);
+            }
+        }
+
+        /// <summary>Work on a line check for a few milliseconds (see <see cref="ContinueLineCheck()"/>).</summary>
+        private void ContinueLineCheck(LineCheck check)
+        {
+
+            System.Diagnostics.Stopwatch timer = System.Diagnostics.Stopwatch.StartNew();
+            while (timer.Elapsed.TotalMilliseconds < LineCheckBudgetMs)
+            {
+                // the next place
+                if (check.Search is null)
+                {
+                    if (!check.Places.TryDequeue(out GameLocation? place))
+                    {
+                        if (check.All)
+                        {
+                            string summary = $"Checked {check.Checked} outdoor places on {Game1.currentSeason} {Game1.dayOfMonth} in {check.Timer.Elapsed.TotalSeconds:0} s: {check.WithLines} with straight snow lines or squares.{check.Summary}"
+                                + (check.Skipped.Count > 0 ? $"\nNot checked (no snow coming or going there, or the mod leaves them alone): {string.Join(", ", check.Skipped)}." : "");
+                            this.Monitor.Log(summary, LogLevel.Info);
+                            string? saved = this.SaveLineReport(summary);
+                            if (check.FromKey)
+                                Game1.addHUDMessage(new HUDMessage($"Checked {Count(check.Checked, "place")}: {check.WithLines} with straight snow lines.{saved}"));
+                        }
+                        this.PendingLineCheck = null;
+                        return;
+                    }
+                    string? why = this.GetLineCheckBlocker(place, out SeasonTileTarget target);
+                    check.Search = why is null ? this.Tiles.StartLineSearch(place, target, check.MinLength, GetBuildingAreas(place), out why) : null;
+                    if (check.Search is null)
+                    {
+                        if (check.All)
+                            check.Skipped.Add(place.NameOrUniqueName);
+                        else
+                            this.Tell($"Nothing to check in {place.DisplayName}: {why ?? "no snow is coming or going here today"}.", check.FromKey);
+                    }
+                    continue;
+                }
+
+                if (!this.Tiles.ContinueLineSearch(check.Search, LineCheckBudgetMs - timer.Elapsed.TotalMilliseconds))
+                    return;
+
+                // that place is done: mark what's in the place you're in, and report it
+                SeasonTileLayer.LineSearch done = check.Search;
+                check.Search = null;
+                check.Checked++;
+                if (!check.All || ReferenceEquals(done.Location, Game1.currentLocation))
+                    this.LineMarks = (done.Location, done.Lines, done.Squares, Game1.ticks + 30 * 60);
+                StringBuilder report = new($"Checked {done.Location.NameOrUniqueName} on {Game1.currentSeason} {Game1.dayOfMonth} in {done.WorkMs:0} ms: {done.Lines.Count} straight snow lines of {check.MinLength}+ tiles and {done.Squares.Count} single snow squares{(check.All ? "." : " (marked on screen for 30 seconds).")}");
+                foreach ((bool vertical, int x, int y, int length) in done.Lines.Take(40))
+                    report.Append(vertical ? $"\n  line down the left side of tiles ({x}, {y}) to ({x}, {y + length - 1})" : $"\n  line along the top of tiles ({x}, {y}) to ({x + length - 1}, {y})");
+                foreach (Microsoft.Xna.Framework.Point tile in done.Squares.Take(40))
+                    report.Append($"\n  square at tile ({tile.X}, {tile.Y})");
+                if (done.Lines.Count > 40 || done.Squares.Count > 40)
+                    report.Append("\n  (only the first 40 of each are listed)");
+                if (!check.All)
+                {
+                    this.Monitor.Log(report.ToString(), LogLevel.Info);
+                    string? saved = this.SaveLineReport(report.ToString());
+                    if (check.FromKey)
+                    {
+                        int found = done.Lines.Count + done.Squares.Count;
+                        Game1.addHUDMessage(new HUDMessage(found == 0
+                            ? $"No straight snow lines in {done.Location.DisplayName}."
+                            : $"Found {Count(done.Lines.Count, "straight snow line")} and {Count(done.Squares.Count, "square")} in {done.Location.DisplayName}, marked on screen.{saved}"));
+                    }
+                }
+                else if (done.Lines.Count > 0 || done.Squares.Count > 0)
+                {
+                    check.WithLines++;
+                    check.Summary.Append('\n').Append(report);
+                }
+            }
+        }
+
+        /// <summary>Save a line check's result as a report to paste into a bug report (line-report.txt in the mod's folder), and copy it to the clipboard.</summary>
+        /// <param name="result">What the check found.</param>
+        /// <returns>A note to add to the on-screen message saying where it went, or <c>null</c> if it couldn't be saved.</returns>
+        private string? SaveLineReport(string result)
+        {
+            try
+            {
+                StringBuilder report = new();
+                report.AppendLine($"Gradual Seasons {this.ModManifest.Version} straight snow line check");
+                report.AppendLine($"Game {Game1.version}, SMAPI {Constants.ApiVersion}, {Constants.TargetPlatform}; {Game1.currentSeason} {Game1.dayOfMonth}, year {Game1.year}");
+                report.AppendLine();
+                report.AppendLine(result);
+                report.AppendLine();
+                report.AppendLine($"Settings: strength {Fmt.Num(this.Config.Strength)}, map changes {this.Config.EnableMapChanges}, buildings and trees {this.Config.EnableMapBuildingsAndTrees}, bit by bit {this.Config.ChangeObjectsBitByBit}, less snowy winter {this.Config.LessSnowyWinter}, bare ground {this.Config.BareGround}");
+                report.AppendLine($"Mods ({this.Helper.ModRegistry.GetAll().Count()}): " + string.Join(", ", this.Helper.ModRegistry.GetAll().Select(mod => $"{mod.Manifest.Name} {mod.Manifest.Version}").OrderBy(name => name, StringComparer.OrdinalIgnoreCase)));
+                string text = report.ToString();
+
+                string path = System.IO.Path.Combine(this.Helper.DirectoryPath, "line-report.txt");
+                System.IO.File.WriteAllText(path, text);
+                bool copied = false;
+                try
+                {
+                    copied = DesktopClipboard.SetText(text);
+                }
+                catch
+                {
+                    // (no clipboard on this system: the file is enough)
+                }
+                this.Monitor.Log($"Saved the report to {path}{(copied ? " and copied it to the clipboard" : "")}.", LogLevel.Info);
+                return copied ? " Report copied to your clipboard." : " Report saved as line-report.txt in the mod's folder.";
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"Couldn't save the line check report. Technical details:\n{ex}", LogLevel.Warn);
+                return null;
+            }
+        }
+
+        /// <summary>A <c>gs_find_lines</c> check in progress (see <see cref="ContinueLineCheck"/>).</summary>
+        private sealed class LineCheck
+        {
+            /// <summary>The places still to check.</summary>
+            public Queue<GameLocation> Places { get; } = new();
+
+            /// <summary>Whether it checks every outdoor place (and reports them together at the end).</summary>
+            public bool All { get; }
+
+            /// <summary>The fewest tiles in a row for a line to count.</summary>
+            public int MinLength { get; }
+
+            /// <summary>The place being checked.</summary>
+            public SeasonTileLayer.LineSearch? Search { get; set; }
+
+            /// <summary>How long the check has taken so far.</summary>
+            public System.Diagnostics.Stopwatch Timer { get; } = System.Diagnostics.Stopwatch.StartNew();
+
+            /// <summary>The places checked, and how many had lines.</summary>
+            public int Checked { get; set; }
+            public int WithLines { get; set; }
+
+            /// <summary>What was found in the places with lines, and the places that couldn't be checked.</summary>
+            public StringBuilder Summary { get; } = new();
+            public List<string> Skipped { get; } = new();
+
+            /// <summary>Whether the player pressed the key, so the result is shown on screen too.</summary>
+            public bool FromKey { get; }
+
+            /// <summary>Construct an instance.</summary>
+            public LineCheck(bool all, int minLength, bool fromKey)
+            {
+                this.All = all;
+                this.MinLength = minLength;
+                this.FromKey = fromKey;
+            }
         }
 
         /// <summary>Draw the falling particles. Call this when the game draws its own weather (<c>RenderSteps.World_Weather</c>).</summary>
@@ -448,11 +809,10 @@ namespace GradualSeasons
                 }
 
                 bool enabled = this.Config.EnableParticles || this.PreviewActive;
-                float treeShare = this.Ground.GetTreeShareOnScreen(location);
                 if (this.PreviewActive)
-                    this.Particles.Draw(spriteBatch, texture, this.PreviewInfo, this.Config, location, enabled, treeShare);
+                    this.Particles.Draw(spriteBatch, texture, this.PreviewInfo, this.Config, location, enabled, this.Ground);
                 else
-                    this.Particles.Draw(spriteBatch, texture, this.Today, this.Config, location, enabled, treeShare);
+                    this.Particles.Draw(spriteBatch, texture, this.Today, this.Config, location, enabled, this.Ground);
             }
             catch (Exception ex)
             {
@@ -500,10 +860,22 @@ namespace GradualSeasons
                 {
                     SeasonTileTarget target = this.GetTileTarget(location, this.Config.EnableMapChanges || this.PreviewActive);
                     List<Microsoft.Xna.Framework.Rectangle>? buildingAreas = null; // (only worked out if part of the paths is redrawn this frame)
+                    int lastTileX = int.MinValue, lastTileY = int.MinValue;
+                    bool lastTileOpen = false;
                     this.Paths.Draw(e.SpriteBatch, location, (int x, int y, out Microsoft.Xna.Framework.Color snow) =>
                     {
-                        buildingAreas ??= GetBuildingAreas(location);
-                        return this.TryGetOpenSnow(location, target, buildingAreas, x, y, out snow);
+                        // (whether a floor, tilled soil or a building covers the tile is the same for its 256 pixels)
+                        snow = default;
+                        int tileX = (int)MathF.Floor(x / 16f);
+                        int tileY = (int)MathF.Floor(y / 16f);
+                        if (tileX != lastTileX || tileY != lastTileY)
+                        {
+                            buildingAreas ??= GetBuildingAreas(location);
+                            lastTileX = tileX;
+                            lastTileY = tileY;
+                            lastTileOpen = IsOpenForPaths(location, buildingAreas, tileX, tileY);
+                        }
+                        return lastTileOpen && this.Tiles.TryGetSnowyGround(location, target, x, y, out snow);
                     });
                 }
             }
@@ -558,6 +930,31 @@ namespace GradualSeasons
             }
         }
 
+        /// <summary>Decide what the map shows this frame and build its tiles (see <see cref="SeasonTileLayer.BeginWorldDraw"/>), as the game starts drawing the ground.</summary>
+        private void BeginWorldDraw()
+        {
+            try
+            {
+                GameLocation? location = Game1.currentLocation;
+                if (location is null || this.GetDrawBlocker(location, inMapScreenshots: true) != null)
+                    this.Tiles.BeginWorldDraw(null, SeasonTileTarget.None);
+                else
+                {
+                    bool enabled = this.Config.EnableMapChanges || this.PreviewActive;
+                    this.Tiles.BeginWorldDraw(location, this.GetTileTarget(location, enabled));
+                }
+            }
+            catch (Exception ex)
+            {
+                this.Tiles.EndWorldDraw();
+                if (!this.LoggedGroundError)
+                {
+                    this.LoggedGroundError = true;
+                    this.Monitor.Log($"Error while preparing the map's seasonal change (repeats are hidden until tomorrow). Technical details:\n{ex}", LogLevel.Error);
+                }
+            }
+        }
+
         /// <inheritdoc cref="IDisplayEvents.RenderingStep"/>
         private void OnRenderingStep(object? sender, RenderingStepEventArgs e)
         {
@@ -565,26 +962,7 @@ namespace GradualSeasons
             {
                 // the game is about to draw the ground: decide what the map shows this frame
                 case RenderSteps.World_Background:
-                    try
-                    {
-                        GameLocation? location = Game1.currentLocation;
-                        if (location is null || this.GetDrawBlocker(location, inMapScreenshots: true) != null)
-                            this.Tiles.BeginWorldDraw(null, SeasonTileTarget.None);
-                        else
-                        {
-                            bool enabled = this.Config.EnableMapChanges || this.PreviewActive;
-                            this.Tiles.BeginWorldDraw(location, this.GetTileTarget(location, enabled));
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        this.Tiles.EndWorldDraw();
-                        if (!this.LoggedGroundError)
-                        {
-                            this.LoggedGroundError = true;
-                            this.Monitor.Log($"Error while preparing the map's seasonal change (repeats are hidden until tomorrow). Technical details:\n{ex}", LogLevel.Error);
-                        }
-                    }
+                    this.BeginWorldDraw();
                     break;
 
                 // the sorted world (including the Front layer) and then the AlwaysFront layer
@@ -670,7 +1048,7 @@ namespace GradualSeasons
                 report.AppendLine($"  Preview:    {(this.PreviewActive ? $"on, showing {this.PreviewSeason} {this.PreviewDay} ({this.PreviewInfo.Describe()})" : "off")}");
                 report.Append(
                     $"  Config:     season changes spring-summer {OnOff(this.Config.EnableSpringToSummer)}, summer-fall {OnOff(this.Config.EnableSummerToFall)}, fall-winter {OnOff(this.Config.EnableFallToWinter)}, winter-spring {OnOff(this.Config.EnableWinterToSpring)}, "
-                    + $"weather changes {OnOff(this.Config.EnableWeatherChanges)} (late-fall snow {OnOff(this.Config.WeatherSnowInLateFall)}, thaw and cold snaps {OnOff(this.Config.WeatherThawAndColdSnaps)}, snowfall in early spring {OnOff(this.Config.EnableSpringSnowfall)}, storms {OnOff(this.Config.WeatherStorms)}), particles {OnOff(this.Config.EnableParticles)} (snow {OnOff(this.Config.EnableFallingSnow)}, leaves {OnOff(this.Config.EnableFallingLeaves)}, petals {OnOff(this.Config.EnableFallingPetals)}), "
+                    + $"weather changes {OnOff(this.Config.EnableWeatherChanges)} (late-fall snow {OnOff(this.Config.WeatherSnowInLateFall)}, thaw and cold snaps {OnOff(this.Config.WeatherThawAndColdSnaps)}, snowfall in early spring {OnOff(this.Config.EnableSpringSnowfall)}, winter in the first spring {OnOff(this.Config.WinterInFirstSpring)}, storms {OnOff(this.Config.WeatherStorms)}), particles {OnOff(this.Config.EnableParticles)} (snow {OnOff(this.Config.EnableFallingSnow)}, leaves {OnOff(this.Config.EnableFallingLeaves)}, petals {OnOff(this.Config.EnableFallingPetals)}), "
                     + $"map changes {OnOff(this.Config.EnableMapChanges)} (water {OnOff(this.Config.EnableWaterChanges)}, buildings, cliffs and map trees {OnOff(this.Config.EnableMapBuildingsAndTrees)}, trees and small things bit by bit {OnOff(this.Config.ChangeObjectsBitByBit)}, fallen leaves {OnOff(this.Config.EnableFallenLeaves)}, summer flowers {OnOff(this.Config.EnableSummerFlowers)}, the farm {OnOff(this.Config.EnableFarmChanges)}, skipped places '{this.Config.SkipLocations}'), "
                     + $"less snowy winter {OnOff(this.Config.LessSnowyWinter)} (snow cover {Fmt.Percent(this.Config.WinterSnowCover)}, bare ground {this.Config.BareGround}, light snow on it {OnOff(this.Config.SnowDusting)}), footprints {OnOff(this.Config.EnableFootprints)}, snow paths {OnOff(this.Config.EnableSnowPaths)}, "
                     + $"trees and buildings {OnOff(this.Config.EnableTreeAndBuildingChanges)}, roof snow {OnOff(this.Config.EnableRoofSnow)}, "
@@ -837,6 +1215,13 @@ namespace GradualSeasons
                 setValue: value => this.Config.EnableSpringSnowfall = value,
                 name: () => "Snowfall in early spring",
                 tooltip: () => "Snow can still fall in the first days of spring: light flurries on dry days, and the odd cold snap turning rain into a snow day. Off: no snow falls in spring, while the last snow on the ground still melts away gradually."
+            );
+            api.AddBoolOption(
+                mod,
+                getValue: () => this.Config.WinterInFirstSpring,
+                setValue: value => this.Config.WinterInFirstSpring = value,
+                name: () => "Winter in the first spring",
+                tooltip: () => "A new game starts in spring with no winter before it, so by default its first days have no leftover snow or cold snaps. Turn this on to have winter linger into the first days of year 1's spring too, like every later spring."
             );
             api.AddBoolOption(
                 mod,
@@ -1063,6 +1448,13 @@ namespace GradualSeasons
                 name: () => "Hold to hide the changes",
                 tooltip: () => "While you hold this key, the map, the ground details and the particles look like the plain game, so you can compare (trees and roof snow stay as they are). Not set by default."
             );
+            api.AddKeybindList(
+                mod,
+                getValue: () => this.Config.FindLinesKey,
+                setValue: value => this.Config.FindLinesKey = value,
+                name: () => "Check for straight snow lines",
+                tooltip: () => "Press this outdoors while snow is coming or going (late fall, early winter, the thaw) to check the place you're in for snow that stops in a straight line along the tile grid. Any spots are marked on screen in red and yellow for 30 seconds, and a report is saved in the mod's folder (line-report.txt) and copied to your clipboard, ready to paste into a bug report. Not set by default."
+            );
 
             api.AddSectionTitle(mod, () => "Troubleshooting");
             api.AddBoolOption(
@@ -1086,6 +1478,26 @@ namespace GradualSeasons
             {
                 this.Monitor.Log($"Error while resetting the config. Technical details:\n{ex}", LogLevel.Error);
             }
+        }
+
+        /// <summary>On a new game's first morning (once the intro is over), ask the host whether winter should linger into this first spring (<see cref="ModConfig.WinterInFirstSpring"/>). A loaded save is never on spring 1 of year 1, since the game saves at night.</summary>
+        private void AskAboutFirstSpring()
+        {
+            this.AskedAboutFirstSpring = true;
+            if (!Context.IsMainPlayer || Game1.year != 1 || Game1.season != Season.Spring || Game1.dayOfMonth != 1
+                || !this.Config.IsEnabled(TransitionKind.WinterToSpring) || TransitionSchedule.LingerDaysFor(Season.Spring, this.Config) == 0)
+                return;
+
+            Game1.currentLocation.createQuestionDialogue(
+                "Gradual Seasons: a new game starts in spring with no winter before it. Let a little winter linger into your first days anyway? (You can change this later in the mod's settings.)",
+                new[] { new Response("Yes", "Yes, a little winter"), new Response("No", "No, start clean") }, // (the game's order: Y picks the first, Escape and N the last)
+                (_, answer) =>
+                {
+                    this.Config.WinterInFirstSpring = answer == "Yes";
+                    this.SaveConfig();
+                    this.Nudger.DecideAgain(this.Config); // (tomorrow's weather was decided at day start, before the answer)
+                    this.Monitor.Log($"New game: winter in the first spring {(this.Config.WinterInFirstSpring ? "on" : "off")} (WinterInFirstSpring).", LogLevel.Info);
+                });
         }
 
         /// <summary>Save the config (called by Generic Mod Config Menu).</summary>

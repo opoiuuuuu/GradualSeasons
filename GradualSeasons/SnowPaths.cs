@@ -591,7 +591,7 @@ namespace GradualSeasons
                     return chunk;
                 }
                 chunk.Texture ??= SeasonTileLayer.CreateLiveTexture(device, ChunkPixels, ChunkPixels); // (its pixels change as people walk, see CreateLiveTexture)
-                chunk.Texture.SetData(pixels);
+                TextureUpload.SetData(chunk.Texture, new Rectangle(0, 0, ChunkPixels, ChunkPixels), pixels, ChunkPixels * ChunkPixels);
                 return chunk;
             }
 

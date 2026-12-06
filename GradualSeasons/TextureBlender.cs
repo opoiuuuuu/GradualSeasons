@@ -74,6 +74,15 @@ namespace GradualSeasons
         /// <summary>The building textures whose roofs already look snowy when loaded (another mod gives them a winter look), by normalized asset name.</summary>
         private readonly HashSet<string> AlreadySnowy = new(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>The building textures and paint masks being edited right now (a building's snow reads its paint mask and the other way round, so each must not load the other while it's being loaded, or SMAPI breaks the loop with a warning).</summary>
+        private readonly HashSet<string> Editing = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Paint masks loaded while their building was being edited, so their snowy roof wasn't marked yet; they're reloaded shortly after.</summary>
+        private readonly HashSet<string> SkippedMasks = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>The unedited pixels of the paint masks being edited right now (see <see cref="Editing"/>).</summary>
+        private readonly Dictionary<string, Color[]> EditingPixels = new(StringComparer.OrdinalIgnoreCase);
+
 
         /*********
         ** Accessors
@@ -156,6 +165,7 @@ namespace GradualSeasons
             List<BlendSpec> previous = new(this.Active);
             this.Active.Clear();
             this.AlreadySnowy.Clear();
+            this.SkippedMasks.Clear();
             this.PlanKey = string.Empty;
             this.Status = IdleStatus;
 
@@ -547,6 +557,8 @@ namespace GradualSeasons
         /// <param name="spec">What to do.</param>
         private void ApplySnow(IAssetData asset, BlendSpec spec)
         {
+            string editing = PathUtilities.NormalizeAssetName(asset.NameWithoutLocale.Name);
+            this.Editing.Add(editing);
             try
             {
                 IAssetDataForImage image = asset.AsImage();
@@ -555,11 +567,18 @@ namespace GradualSeasons
                 int height = texture.Height;
                 Color[] pixels = new Color[width * height];
                 texture.GetData(pixels);
+                if (spec.Kind == BlendKind.SnowyRoofMask)
+                    this.EditingPixels[editing] = (Color[])pixels.Clone(); // (its building may ask for it while this edit loads the building)
 
                 int changed;
                 if (spec.Kind == BlendKind.SnowyRoofMask)
                 {
                     // mark exactly the mask pixels that get snow on the building (the mask is this asset)
+                    if (spec.RoofTextureName != null && this.Editing.Contains(PathUtilities.NormalizeAssetName(spec.RoofTextureName)))
+                    {
+                        this.SkippedMasks.Add(editing); // (the building is loading it right now; mark it once the building is done)
+                        return;
+                    }
                     Color[]? building = this.TryGetPixels(spec.RoofTextureName, width, height);
                     if (building is null)
                         return;
@@ -571,7 +590,7 @@ namespace GradualSeasons
                 else
                 {
                     Color[]? mask = this.TryGetPixels(spec.MaskAssetName, width, height);
-                    bool[] roof = RoofSnow.FindRoof(pixels, width, height, mask, spec.SourceRect, spec.Seed, spec.MinMaskFit, out int mismatchedFrames);
+                    bool[] roof = RoofSnow.FindRoof(pixels, width, height, mask, spec.SourceRect, spec.Seed, spec.MinMaskFit, out int mismatchedFrames, borrowedMask: spec.MinMaskFit < OwnMaskFit); // (only borrowed masks get the lower fit)
 
                     // another mod may already give this building a winter look (like a seasonal buildings mod), so don't add snow on top
                     string name = PathUtilities.NormalizeAssetName(asset.NameWithoutLocale.Name);
@@ -595,6 +614,25 @@ namespace GradualSeasons
             {
                 this.Monitor.Log($"Couldn't put snow on {asset.NameWithoutLocale}, so it keeps its normal look. Technical details:\n{ex}", LogLevel.Warn);
             }
+            finally
+            {
+                this.Editing.Remove(editing);
+                this.EditingPixels.Remove(editing);
+            }
+        }
+
+        /// <summary>Reload the paint masks that were loaded while their building was being edited (see <see cref="SkippedMasks"/>). Call this now and then, outside of asset loading.</summary>
+        public void ReloadSkipped()
+        {
+            if (this.SkippedMasks.Count == 0 || this.Editing.Count > 0)
+                return;
+            List<string> masks = new(this.SkippedMasks);
+            this.SkippedMasks.Clear();
+            foreach (string mask in masks)
+            {
+                if (Find(this.Active, mask) != null)
+                    this.Invalidate(mask);
+            }
         }
 
         /// <summary>Get another texture's pixels, if it exists and is the same size (like a building's paint mask).</summary>
@@ -604,6 +642,13 @@ namespace GradualSeasons
         private Color[]? TryGetPixels(string? assetName, int width, int height)
         {
             if (assetName is null)
+                return null;
+
+            // a paint mask being edited right now (it's loading this building): use its pixels instead of loading it again
+            string normalized = PathUtilities.NormalizeAssetName(assetName);
+            if (this.EditingPixels.TryGetValue(normalized, out Color[]? editing))
+                return editing.Length == width * height ? (Color[])editing.Clone() : null;
+            if (this.Editing.Contains(normalized))
                 return null;
 
             try

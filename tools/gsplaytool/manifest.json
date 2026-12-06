@@ -1,0 +1,10 @@
+{
+  "Name": "Gradual Seasons test tool (temporary)",
+  "Author": "temporary",
+  "Version": "1.0.0",
+  "Description": "Temporary test tool, not part of Gradual Seasons: change the date, weather and time with a key press and warp to test spots, on a throwaway save copy. Remove after use.",
+  "UniqueID": "temporary.GSPlayTool",
+  "EntryDll": "GSPlayTool.dll",
+  "MinimumApiVersion": "4.0.0",
+  "UpdateKeys": []
+}
