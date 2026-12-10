@@ -1135,7 +1135,19 @@ namespace GradualSeasons
             }
             catch (Exception ex)
             {
-                this.Monitor.Log($"Couldn't read config.json, so the default settings are used for now. Fix or delete the file to change the settings. Technical details:\n{ex}", LogLevel.Warn);
+                // (keep a copy: saving the settings later, like the first-spring question does, writes a new file over it)
+                string path = System.IO.Path.Combine(this.Helper.DirectoryPath, "config.json");
+                string copy = string.Empty;
+                try
+                {
+                    System.IO.File.Copy(path, path + ".broken", overwrite: true);
+                    copy = " A copy of it was saved as config.json.broken, so your settings aren't lost if the mod saves its settings later.";
+                }
+                catch
+                {
+                    // (no copy, but the defaults still work)
+                }
+                this.Monitor.Log($"Couldn't read config.json, so the default settings are used for now. Fix or delete the file to change the settings.{copy} Technical details:\n{ex}", LogLevel.Warn);
                 config = new ModConfig();
             }
 

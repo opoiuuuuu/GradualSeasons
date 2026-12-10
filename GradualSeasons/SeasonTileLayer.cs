@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using StardewModdingAPI;
@@ -284,6 +285,21 @@ namespace GradualSeasons
 
         /// <summary>The share of a small object's tiles that must be drawn differently in spring, summer and fall for it to count as a different thing in each season, which switches as a whole on the first day of the season (see <see cref="ObjectGroup.SwapsWhole"/>). In tests the town's flower bed decoration and seasonal stall scored 71-100%, and trees at most 58% (flowers at their foot change, their leaves don't).</summary>
         private const float SwapTileShare = 0.7f;
+
+        /// <summary>How seldom a pixel's change of colour between the two seasons must be seen on a map's ground, against how often each of its two colours is, for it to be part of a decoration drawn in one season only (see <see cref="FindGroundDecorations"/>). The ground's own changes of colour (sand to sand, grass to grass) are seen far more often.</summary>
+        private const float RareChangeShare = 0.05f;
+
+        /// <summary>How far a decoration's colours must be from all of the main colours of the map's ground in its season (the most red, green or blue differs), for it to count (see <see cref="FindGroundDecorations"/>). Grass tufts drawn differently each season are made of the ground's own greens and browns; a towel's blues and reds aren't.</summary>
+        private const int ForeignColourDistance = 24;
+
+        /// <summary>The share of a map's ground pixels that its main colours in a season make up (see <see cref="FindGroundDecorations"/>).</summary>
+        private const float MainGroundColourShare = 0.95f;
+
+        /// <summary>The fewest pixels a decoration drawn on a ground tile in one season only must have inside it (pixels whose four next pixels are part of it too) to count: a solid shape like a towel, not the specks and thin strokes of a ground texture (see <see cref="FindGroundDecorations"/>). In tests the beach towels had 94-119 and the forest's bunting 29-45, while grass had at most 5.</summary>
+        private const int DecorationCore = 16;
+
+        /// <summary>The ground tiles of each map with a decoration drawn in one season only, for the day and season they were found for (see <see cref="GetGroundDecorations"/>).</summary>
+        private readonly ConditionalWeakTable<Map, GroundDecorations> GroundDecorationsByMap = new();
 
         /// <summary>The things drawn on each map over the ground, for the day and seasons they were found for (see <see cref="TryGetWholeObject"/>).</summary>
         private readonly ConditionalWeakTable<Map, MapObjects> MapObjectsByMap = new();
@@ -598,7 +614,7 @@ namespace GradualSeasons
             this.PrepareCells(state, location, map, target);
         }
 
-        /// <summary>Work out ahead of time what a place needs on the day (its tile sheets in each season, which pixels other mods' art keeps, whether it waits for day 1, and the small things drawn on its map), so arriving there later doesn't have to.</summary>
+        /// <summary>Work out ahead of time what a place needs on the day (its tile sheets in each season, which pixels other mods' art keeps, whether it waits for day 1, the small things drawn on its map, its paving's colours and the decorations on its ground), so arriving there later doesn't have to.</summary>
         /// <param name="location">The location.</param>
         /// <param name="target">What the map will show there today.</param>
         /// <remarks>Call this at the start of the day, while the game is still loading it: this work takes from a few milliseconds to a few hundred for the first place of the day (most of it is shared by every place using the same tile sheets), and done on arrival it made the first frame in a new place stutter.</remarks>
@@ -630,21 +646,48 @@ namespace GradualSeasons
             if (target.BareShare > 0f)
                 this.IsSmallObject(location, 0, 0);
 
-            // and the colour changes that belong to its paving (on the finder's state, so the screen's isn't touched)
+            // and the colour changes that belong to its paving (on the finder's state, so the screen's isn't touched), and the
+            // decorations drawn on its ground in one season only
             int dateKey = this.StartDayIfNeeded();
             if (!this.FinderState.IsFor(location, map, target, dateKey))
                 this.FinderState.StartFor(location, map, target, dateKey);
             this.GetPavingColours(this.FinderState, location, target.OverlaySeason);
+            this.GetGroundDecorations(location, target.OverlaySeason);
         }
 
         /// <summary>Do the one-time setup the first changed tile would otherwise wait for (reading the patch pattern's spread of values, about a fifth of a second, and making this screen's first atlas page). Call this while the day is loading.</summary>
         public void WarmUpScreen()
         {
             FieldQuantiles.Get(0.5f);
+            WarmUpDecorationSearch();
             ScreenState state = this.GetState();
             if (state.Atlases.Count == 0)
                 state.Atlases.Add(CreateLiveTexture(Game1.graphics.GraphicsDevice, AtlasSize, AtlasSize));
         }
+
+        /// <summary>Run the search for decorations drawn on the ground in one season only (see <see cref="FindGroundDecorations"/>) once on a few made-up tiles, so its code is compiled while the day loads instead of in the first place that needs it (that took about 15 ms of one frame on arrival).</summary>
+        private static void WarmUpDecorationSearch()
+        {
+            if (DecorationSearchReady)
+                return;
+            DecorationSearchReady = true;
+
+            Color[] Fill(Color colour)
+            {
+                Color[] tile = new Color[TileSize * TileSize];
+                Array.Fill(tile, colour);
+                return tile;
+            }
+            Color sand = new(240, 200, 110);
+            Color otherSand = new(230, 180, 140);
+            Color[] towel = Fill(sand);
+            for (int row = 4; row < 12; row++)
+                Array.Fill(towel, new Color(90, 190, 230), row * TileSize + 4, 8);
+            FindGroundDecorations(new[] { (Fill(sand), Fill(otherSand), 100), (towel, Fill(otherSand), 1), (Fill(otherSand), towel, 1) });
+        }
+
+        /// <summary>Whether <see cref="WarmUpDecorationSearch"/> has run.</summary>
+        private static bool DecorationSearchReady;
 
         /// <summary>Forget the tile sheets read on an earlier day (other mods may edit them daily).</summary>
         /// <returns>Today's date key.</returns>
@@ -2323,6 +2366,322 @@ namespace GradualSeasons
             return paving;
         }
 
+        /// <summary>Get the ground tiles of a map with a decoration drawn in one of the two seasons only (see <see cref="FindGroundDecorations"/>), found once per map, day and season.</summary>
+        /// <param name="location">The location.</param>
+        /// <param name="overlaySeason">The season shown on top of the current map.</param>
+        /// <returns>The tiles by tile sheet and index, or <c>null</c> if there are none. Not when winter is one of the seasons: the snow comes and goes in patches on purpose, and the bare patches and snow rims have their own rules.</returns>
+        private Dictionary<(TileSheet Sheet, int Index), GroundDecoration>? GetGroundDecorations(GameLocation location, Season overlaySeason)
+        {
+            Map? map = location.Map;
+            Layer? back = map?.GetLayer("Back");
+            if (map is null || back is null || overlaySeason == Season.Winter || location.GetSeason() == Season.Winter)
+                return null;
+            if (this.GroundDecorationsByMap.TryGetValue(map, out GroundDecorations? known) && known.DateKey == this.SheetsDateKey && known.OverlaySeason == overlaySeason
+                && known.Width == back.LayerWidth && known.Height == back.LayerHeight)
+                return known.Tiles;
+
+            // how often each tile is used on the ground (not the moving ones, like the water's, which change in their own way)
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            Dictionary<(TileSheet Sheet, int Index), int> uses = new();
+            foreach (KeyValuePair<Layer, int> entry in location.backgroundLayers)
+            {
+                Layer ground = entry.Key;
+                for (int y = 0; y < ground.LayerHeight; y++)
+                {
+                    for (int x = 0; x < ground.LayerWidth; x++)
+                    {
+                        Tile? tile = ground.Tiles[x, y];
+                        if (tile?.TileSheet is null || tile is AnimatedTile)
+                            continue;
+                        var key = (tile.TileSheet, tile.TileIndex);
+                        uses.TryGetValue(key, out int count);
+                        uses[key] = count + 1;
+                    }
+                }
+            }
+
+            // their pixels in each season
+            List<(TileSheet Sheet, int Index)> keys = new(uses.Count);
+            List<(Color[] Now, Color[] Other, int Uses)> tiles = new(uses.Count);
+            foreach (var use in uses)
+            {
+                (TileSheet sheet, int index) = use.Key;
+                if (string.IsNullOrEmpty(sheet.ImageSource) || !this.TryGetOtherSheet(sheet.ImageSource, overlaySeason, out _, out SheetData? other))
+                    continue;
+                SheetData? current = this.LoadSheet(sheet.ImageSource);
+                xTile.Dimensions.Rectangle bounds = sheet.GetTileImageBounds(index);
+                if (current is null || current.Width != other.Width || current.Height != other.Height || !IsInside(bounds, current))
+                    continue;
+
+                Color[] now = new Color[TileSize * TileSize];
+                Color[] next = new Color[TileSize * TileSize];
+                for (int row = 0; row < TileSize; row++)
+                {
+                    Array.Copy(current.Pixels, (bounds.Y + row) * current.Width + bounds.X, now, row * TileSize, TileSize);
+                    Array.Copy(other.Pixels, (bounds.Y + row) * other.Width + bounds.X, next, row * TileSize, TileSize);
+                }
+                keys.Add(use.Key);
+                tiles.Add((now, next, use.Value));
+            }
+
+            Color[]?[] found = FindGroundDecorations(tiles);
+            Dictionary<(TileSheet Sheet, int Index), GroundDecoration>? decorations = null;
+            for (int i = 0; i < found.Length; i++)
+            {
+                if (found[i] is not Color[] without)
+                    continue;
+                byte[] side = new byte[without.Length];
+                for (int p = 0; p < without.Length; p++)
+                    side[p] = without[p] == tiles[i].Other[p] ? (byte)0 : without[p] == tiles[i].Now[p] ? (byte)1 : (byte)2;
+                (decorations ??= new())[keys[i]] = new GroundDecoration(side, without);
+            }
+            double milliseconds = (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            this.Monitor.Log($"Found {decorations?.Count ?? 0} ground tiles with a decoration drawn in one season only on {location.NameOrUniqueName} ({tiles.Count} different ground tiles) in {milliseconds:0.0} ms.", LogLevel.Trace);
+
+            this.GroundDecorationsByMap.AddOrUpdate(map, new GroundDecorations(this.SheetsDateKey, overlaySeason, back.LayerWidth, back.LayerHeight, decorations));
+            return decorations;
+        }
+
+        /// <summary>Get the decoration drawn on a ground tile in one season only, if it has one (see <see cref="GetGroundDecorations"/>). Never on water, which changes in its own way.</summary>
+        /// <param name="location">The location.</param>
+        /// <param name="overlaySeason">The season shown on top of the current map.</param>
+        /// <param name="tile">The tile on one of the map's ground layers.</param>
+        /// <param name="x">The tile's X position on the map.</param>
+        /// <param name="y">The tile's Y position on the map.</param>
+        private GroundDecoration? GetGroundDecoration(GameLocation location, Season overlaySeason, Tile tile, int x, int y)
+        {
+            return tile.TileSheet != null && !IsWater(location, x, y) && this.GetGroundDecorations(location, overlaySeason) is { } decorations
+                && decorations.TryGetValue((tile.TileSheet, tile.TileIndex), out GroundDecoration? decoration)
+                ? decoration
+                : null;
+        }
+
+        /// <summary>Find the ground tiles with a decoration drawn in one of the two seasons only, like the towels on the beach in summer, and get each of them in the other season without it, so the decoration comes and goes whole on day 1 with the map's own art instead of being cut by the patches.</summary>
+        /// <param name="tiles">Each tile used on the map's ground: its pixels this season and in the other season (16x16, row by row), and how many times it's used.</param>
+        /// <returns>For each tile, its pixels in the other season without the decoration, or <c>null</c> if it has none. A decoration this season shows as it is (it stays until the season changes); one the other season has shows as the ground the other season has there (the colour this tile's ground usually turns), so it only appears on day 1.</returns>
+        /// <remarks>
+        /// A decoration's pixels change colour in a way seldom seen on the rest of the map's ground (see <see cref="RareChangeShare"/>), to or from
+        /// colours unlike the ground's (see <see cref="ForeignColourDistance"/>), in a solid shape (see <see cref="DecorationCore"/>). Grass tufts
+        /// and pebbles drawn differently each season don't count: they're made of the ground's own colours, in specks and thin strokes, and a patch
+        /// edge through them looks natural. A towel cut by a patch edge left a strip of it on the sand the next season.
+        /// </remarks>
+        internal static Color[]?[] FindGroundDecorations(IReadOnlyList<(Color[] Now, Color[] Other, int Uses)> tiles)
+        {
+            Color[]?[] found = new Color[]?[tiles.Count];
+
+            // how often each colour is seen on the ground in each season, and each change of colour between them (a pixel that keeps
+            // its colour is only counted as a colour)
+            Dictionary<uint, long> nowCounts = new();
+            Dictionary<uint, long> otherCounts = new();
+            Dictionary<ulong, long> changes = new();
+            bool anyChange = false;
+            foreach (var tile in tiles)
+            {
+                if (tile.Now.Length != TileSize * TileSize || tile.Other.Length != TileSize * TileSize)
+                    continue;
+                for (int i = 0; i < tile.Now.Length; i++)
+                {
+                    Color now = tile.Now[i];
+                    Color other = tile.Other[i];
+                    if (now.A < CoverAlpha || other.A < CoverAlpha)
+                        continue;
+                    CollectionsMarshal.GetValueRefOrAddDefault(nowCounts, now.PackedValue, out _) += tile.Uses;
+                    CollectionsMarshal.GetValueRefOrAddDefault(otherCounts, other.PackedValue, out _) += tile.Uses;
+                    if (now.PackedValue != other.PackedValue)
+                    {
+                        CollectionsMarshal.GetValueRefOrAddDefault(changes, PackPair(now, other), out _) += tile.Uses;
+                        anyChange = true;
+                    }
+                }
+            }
+            if (!anyChange)
+                return found;
+            List<Color> nowMain = GetMainColours(nowCounts);
+            List<Color> otherMain = GetMainColours(otherCounts);
+            Dictionary<uint, bool> nowForeign = new();
+            Dictionary<uint, bool> otherForeign = new();
+            Dictionary<uint, (uint Other, long Count)>? usual = null;
+
+            // which side each pixel's decoration is on: 1 for this season, 2 for the other season
+            byte GetSide(Color now, Color other)
+            {
+                if (now.A < CoverAlpha || other.A < CoverAlpha || LooksSame(now, other))
+                    return 0;
+                long change = changes[PackPair(now, other)];
+                long nowCount = nowCounts[now.PackedValue];
+                long otherCount = otherCounts[other.PackedValue];
+                if (change >= nowCount * RareChangeShare && change >= otherCount * RareChangeShare)
+                    return 0; // (the usual change of one of its colours)
+                return nowCount < otherCount ? (byte)1 : (byte)2; // (the decoration's colour is the rarer one)
+            }
+
+            byte[] side = new byte[TileSize * TileSize];
+            List<int> grown = new();
+            for (int t = 0; t < tiles.Count; t++)
+            {
+                var tile = tiles[t];
+                if (tile.Now.Length != side.Length || tile.Other.Length != side.Length)
+                    continue;
+
+                // the pixels that change in an unusual way to or from a colour the ground doesn't have
+                Array.Clear(side);
+                int marked = 0;
+                for (int i = 0; i < side.Length; i++)
+                {
+                    byte s = GetSide(tile.Now[i], tile.Other[i]);
+                    if (s == 0)
+                        continue;
+                    bool inNow = s == 1;
+                    if (!IsForeignColour(inNow ? tile.Now[i] : tile.Other[i], inNow ? nowMain : otherMain, inNow ? nowForeign : otherForeign))
+                        continue;
+                    side[i] = s;
+                    marked++;
+                }
+
+                // in a solid shape
+                if (marked < DecorationCore || CountInside(side) < DecorationCore)
+                    continue;
+
+                // with its outline: the pixels next to it that change in an unusual way too, whatever their colour
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    grown.Clear();
+                    for (int i = 0; i < side.Length; i++)
+                    {
+                        if (side[i] == 0 && HasMarkedNeighbour(side, i))
+                        {
+                            byte s = GetSide(tile.Now[i], tile.Other[i]);
+                            if (s != 0)
+                                grown.Add(i | s << 16);
+                        }
+                    }
+                    foreach (int entry in grown)
+                        side[entry & 0xFFFF] = (byte)(entry >> 16);
+                }
+
+                // the tile in the other season without it
+                Color[] without = (Color[])tile.Other.Clone();
+                for (int i = 0; i < side.Length; i++)
+                {
+                    if (side[i] == 1)
+                        without[i] = tile.Now[i];
+                    else if (side[i] == 2)
+                    {
+                        usual ??= GetUsualChanges(changes, nowCounts);
+                        Color now = tile.Now[i];
+                        without[i] = usual.TryGetValue(now.PackedValue, out var change) && change.Other != tile.Other[i].PackedValue
+                            ? new Color(change.Other)
+                            : now; // (a colour seen nowhere else stays as it is)
+                    }
+                }
+                found[t] = without;
+            }
+            return found;
+        }
+
+        /// <summary>Get the colours that most of a map's ground is made of in a season (see <see cref="MainGroundColourShare"/>).</summary>
+        /// <param name="counts">How often each colour is seen.</param>
+        private static List<Color> GetMainColours(Dictionary<uint, long> counts)
+        {
+            List<KeyValuePair<uint, long>> sorted = new(counts);
+            sorted.Sort((a, b) => b.Value.CompareTo(a.Value));
+            long total = 0;
+            foreach (var entry in sorted)
+                total += entry.Value;
+
+            List<Color> main = new();
+            long sum = 0;
+            foreach (var entry in sorted)
+            {
+                if (sum >= total * MainGroundColourShare)
+                    break;
+                main.Add(new Color(entry.Key));
+                sum += entry.Value;
+            }
+            return main;
+        }
+
+        /// <summary>Get whether a colour is unlike all of the main colours of a map's ground (see <see cref="ForeignColourDistance"/>).</summary>
+        /// <param name="colour">The colour.</param>
+        /// <param name="main">The ground's main colours in the colour's season (see <see cref="GetMainColours"/>).</param>
+        /// <param name="known">The colours already checked.</param>
+        private static bool IsForeignColour(Color colour, List<Color> main, Dictionary<uint, bool> known)
+        {
+            if (known.TryGetValue(colour.PackedValue, out bool foreign))
+                return foreign;
+            foreign = true;
+            foreach (Color ground in main)
+            {
+                if (Math.Max(Math.Abs(colour.R - ground.R), Math.Max(Math.Abs(colour.G - ground.G), Math.Abs(colour.B - ground.B))) <= ForeignColourDistance)
+                {
+                    foreign = false;
+                    break;
+                }
+            }
+            known[colour.PackedValue] = foreign;
+            return foreign;
+        }
+
+        /// <summary>Get the colour each colour of a map's ground most often has in the other season.</summary>
+        /// <param name="changes">How often each change of colour is seen (see <see cref="PackPair"/>).</param>
+        /// <param name="nowCounts">How often each colour is seen this season (those not in a change kept their colour).</param>
+        private static Dictionary<uint, (uint Other, long Count)> GetUsualChanges(Dictionary<ulong, long> changes, Dictionary<uint, long> nowCounts)
+        {
+            Dictionary<uint, (uint Other, long Count)> usual = new();
+            Dictionary<uint, long> changed = new();
+            foreach (var entry in changes)
+            {
+                uint now = (uint)(entry.Key >> 32);
+                CollectionsMarshal.GetValueRefOrAddDefault(changed, now, out _) += entry.Value;
+                if (!usual.TryGetValue(now, out var best) || entry.Value > best.Count)
+                    usual[now] = ((uint)entry.Key, entry.Value);
+            }
+            foreach (var entry in changed)
+            {
+                long kept = nowCounts.GetValueOrDefault(entry.Key) - entry.Value;
+                if (kept >= usual[entry.Key].Count)
+                    usual[entry.Key] = (entry.Key, kept); // (it usually keeps its colour)
+            }
+            return usual;
+        }
+
+        /// <summary>Count the marked pixels of a 16x16 tile whose four next pixels are all marked too.</summary>
+        /// <param name="marks">The marks, row by row (0 for none).</param>
+        private static int CountInside(byte[] marks)
+        {
+            int inside = 0;
+            for (int row = 1; row < TileSize - 1; row++)
+            {
+                for (int column = 1; column < TileSize - 1; column++)
+                {
+                    int i = row * TileSize + column;
+                    if (marks[i] != 0 && marks[i - 1] != 0 && marks[i + 1] != 0 && marks[i - TileSize] != 0 && marks[i + TileSize] != 0)
+                        inside++;
+                }
+            }
+            return inside;
+        }
+
+        /// <summary>Get whether any of the eight pixels around a pixel of a 16x16 tile is marked.</summary>
+        /// <param name="marks">The marks, row by row (0 for none).</param>
+        /// <param name="index">The pixel's index.</param>
+        private static bool HasMarkedNeighbour(byte[] marks, int index)
+        {
+            int row = index / TileSize;
+            int column = index % TileSize;
+            for (int dy = -1; dy <= 1; dy++)
+            {
+                for (int dx = -1; dx <= 1; dx++)
+                {
+                    int y = row + dy;
+                    int x = column + dx;
+                    if ((dx != 0 || dy != 0) && x >= 0 && y >= 0 && x < TileSize && y < TileSize && marks[y * TileSize + x] != 0)
+                        return true;
+                }
+            }
+            return false;
+        }
+
         /// <summary>Pack how a pixel changes between the seasons (its colour this season and in the other season) into one number.</summary>
         /// <param name="now">The pixel this season.</param>
         /// <param name="other">The pixel in the other season.</param>
@@ -3264,15 +3623,7 @@ namespace GradualSeasons
             // another mod's art for this season only (like a Content Patcher edit with the {{season}} token) isn't in the other
             // season's tile sheet yet, so it stays as it is until the season changes instead of being painted over
             SheetData? current = this.LoadSheet(sheet.ImageSource);
-            KeptPixels? kept = this.GetKeptPixels(sheet.ImageSource, current, otherPath, other);
-            float keptShare = kept != null && current != null ? kept.GetTileShare(bounds.X, bounds.Y, current.Pixels) : 0f;
-
-            // but another mod's ice on the water's own moving tiles (like a frozen fountain) melts with the season, so the thaw
-            // never leaves square blocks of ice on the water (its tile can be kept along with other art next to it in the tile
-            // sheet, like a town retexture's buildings)
-            if (keptShare > 0f && tile is AnimatedTile && current != null && current.Width == other.Width && current.Height == other.Height
-                && kept!.IsIceOverWater(bounds.X, bounds.Y, current.Pixels, other.Pixels))
-                keptShare = 0f;
+            float keptShare = this.GetKeptShare(sheet, tile, bounds, current, otherPath, other, out KeptPixels? kept);
 
             // (a water tile's water always fades evenly with the pond, whatever art is kept on it, so the lake never shows square
             // blocks; see FadeWaterPixels)
@@ -3281,7 +3632,7 @@ namespace GradualSeasons
                 // (the tiles next to it hold back their change from its sides, see FindSeams)
                 if (current is null || current.Width != other.Width || current.Height != other.Height)
                     return Cell.Empty;
-                Border keptEdges = GetBorder(null, other, bounds.X, bounds.Y, current.Pixels, orientation);
+                Border keptEdges = GetBorder(null, other.Pixels, other.Width, bounds.X, bounds.Y, current.Pixels, orientation);
                 this.FindSeams(state, location, layer, layerIndex, x, y, ref keptEdges, canMend: false); // (so a next tile made earlier holds back from it)
                 if (state.Composing)
                     state.ComposedEdges[new CellKey(layerIndex, x, y, tile.TileIndex)] = keptEdges;
@@ -3304,6 +3655,20 @@ namespace GradualSeasons
             kinds?.Prepare(bounds.X, bounds.Y);
             bool snow = target.OverlaySeason == Season.Winter;
 
+            // a decoration drawn on the ground in one season only (like a towel on the beach in summer) comes and goes whole on day 1 with
+            // the map's own art, while the ground around it follows the patches: a patch edge cut it like any other art, and its end stayed
+            // behind on the sand the next season. Such a tile is made from its pixels in the other season without the decoration (see
+            // FindGroundDecorations), so the patches, the seam mender and the paving fade below all treat the decoration as unchanging
+            GroundDecoration? decoration = group == WorldDrawStep.Background && currentPixels != null && keptShare <= 0f
+                ? this.GetGroundDecoration(location, target.OverlaySeason, tile, x, y)
+                : null;
+            decoration?.Fill(currentPixels!, other.Pixels, other.Width, bounds.X, bounds.Y, state.DecorationNow, state.DecorationOther);
+            Color[] otherPixels = decoration != null ? state.DecorationOther : other.Pixels;
+            int otherWidth = decoration != null ? TileSize : other.Width;
+            int sourceX = decoration != null ? 0 : bounds.X;
+            int sourceY = decoration != null ? 0 : bounds.Y;
+            Color[]? nowPixels = decoration != null ? state.DecorationNow : currentPixels;
+
             // snow the other season doesn't have on this layer (like a drift piled against a tree, which is gone in spring) melts
             // away in the same patches as the ground: there the overlay shows what the layers underneath look like in the other
             // season, instead of the snow staying as a tile-shaped block until day 1. The same goes for anything a Buildings tile
@@ -3311,8 +3676,8 @@ namespace GradualSeasons
             // frozen basin underneath shows): people and things are drawn after that layer, so nothing else needs redrawing
             Color[]? below = currentPixels != null
                 && !IsWater(location, x, y)
-                && (TakesAwaySnow(other.Pixels, other.Width, bounds.X, bounds.Y, currentPixels, keep)
-                    || (group == WorldDrawStep.Buildings && TakesAwayMost(other.Pixels, other.Width, bounds.X, bounds.Y, currentPixels, keep)))
+                && (TakesAwaySnow(otherPixels, otherWidth, sourceX, sourceY, nowPixels!, keep)
+                    || (group == WorldDrawStep.Buildings && TakesAwayMost(otherPixels, otherWidth, sourceX, sourceY, nowPixels!, keep)))
                 && this.ComposeLayersBelow(state, location, layer, x, y, target)
                     ? state.BelowPixels
                     : null;
@@ -3399,13 +3764,13 @@ namespace GradualSeasons
             int covered;
             while (true)
             {
-                shown = ComposeTile(other.Pixels, other.Width, bounds.X, bounds.Y, currentPixels, keep, orientation, x, y, state.Seed, threshold, target.Ramp, GetSpeckleRate(target), pathBias, state.Mask, shadeEdges: snow, state.CellPixels, out anyEdge, out covered, below, bareThreshold, bareShows: !snow, strictBare: strictBare, fromHighEnd: target.FromHighEnd, bareMask: bareMask, dryGrass: target.DryGrass, snowRim: snowRim,
+                shown = ComposeTile(otherPixels, otherWidth, sourceX, sourceY, nowPixels, keep, orientation, x, y, state.Seed, threshold, target.Ramp, GetSpeckleRate(target), pathBias, state.Mask, shadeEdges: snow, state.CellPixels, out anyEdge, out covered, below, bareThreshold, bareShows: !snow, strictBare: strictBare, fromHighEnd: target.FromHighEnd, bareMask: bareMask, dryGrass: target.DryGrass, snowRim: snowRim,
                     bareSource: bareSource, dryGrassBareOnly: target.DryGrassBareOnly, greenGrass: target.GreenGrass, dusting: target.Dusting,
                     objectMask: wholeObject ? state.ObjectMask : null, objectShare: wholeObject ? FieldQuantiles.GetShare(Field(state.Seed, objectX, objectY)) : 0f, groundBareThreshold: groundBareThreshold, belowNow: below != null ? state.BelowNowPixels : null,
-                    objectStays: wholeObject && objectSwapsWhole, rimAcross: rimAcross, retreat: retreat, winterSnow: kinds?.WinterSnow);
+                    objectStays: wholeObject && objectSwapsWhole, rimAcross: rimAcross, retreat: retreat, winterSnow: decoration is null ? kinds?.WinterSnow : null);
                 if (currentPixels is null || retreat != null)
                     break;
-                edges = GetBorder(state.CellPixels, other, bounds.X, bounds.Y, currentPixels, orientation);
+                edges = GetBorder(state.CellPixels, otherPixels, otherWidth, sourceX, sourceY, nowPixels!, orientation);
                 retreat = this.FindSeams(state, location, layer, layerIndex, x, y, ref edges, canMend: mendable);
                 if (state.Composing)
                     state.ComposedEdges[new CellKey(layerIndex, x, y, tile.TileIndex)] = edges;
@@ -3416,7 +3781,7 @@ namespace GradualSeasons
             // (after the water or paving fades below, the sides are noted as they're finally drawn)
             Cell WithFinalEdges(Cell cell)
             {
-                edges = GetBorder(state.CellPixels, other, bounds.X, bounds.Y, currentPixels!, orientation);
+                edges = GetBorder(state.CellPixels, otherPixels, otherWidth, sourceX, sourceY, nowPixels!, orientation);
                 if (state.Composing)
                     state.ComposedEdges[new CellKey(layerIndex, x, y, tile.TileIndex)] = edges;
                 return cell.WithEdges(edges);
@@ -3445,7 +3810,7 @@ namespace GradualSeasons
                 if (paved || pavingColours is { Count: > 0 })
                 {
                     float share = target.OverlayShare * (snow ? PathSnowShare : 1f);
-                    int faded = FadePavingShift(other.Pixels, other.Width, bounds.X, bounds.Y, currentPixels, keep, orientation, share, state.CellPixels, pavingColours);
+                    int faded = FadePavingShift(otherPixels, otherWidth, sourceX, sourceY, nowPixels!, keep, orientation, share, state.CellPixels, pavingColours);
                     if (shown == 0 && faded == 0)
                         return WithFinalEdges(Cell.Empty);
                     if (paved || faded > 0)
@@ -3459,7 +3824,7 @@ namespace GradualSeasons
             // a fully turned tile can be drawn straight from the other season's tile sheet, unless some of its pixels differ by too
             // little to count (those are left out above, so drawing them here would turn the middle of every patch into whole tiles
             // a shade off, like on a road a tile sheet pack shades slightly differently each season)
-            if (covered == TileSize * TileSize && !anyEdge && orientation == 0 && keptShare <= 0f && below is null && target.DryGrass <= 0f && !target.GreenGrass && bareSource is null && (currentPixels is null || !HasSubtleDifferences(other.Pixels, other.Width, bounds.X, bounds.Y, currentPixels)))
+            if (covered == TileSize * TileSize && !anyEdge && orientation == 0 && keptShare <= 0f && decoration is null && below is null && target.DryGrass <= 0f && !target.GreenGrass && bareSource is null && (currentPixels is null || !HasSubtleDifferences(other.Pixels, other.Width, bounds.X, bounds.Y, currentPixels)))
                 return new Cell(other.Texture, source, Color.White).WithEdges(edges);
 
             // otherwise draw it from the atlas
@@ -3468,12 +3833,13 @@ namespace GradualSeasons
 
         /// <summary>Get which pixels along a tile's sides visibly change in its overlay, and which could change at all (see <see cref="Border"/>).</summary>
         /// <param name="output">The tile's overlay pixels (see <see cref="ComposeTile"/>), or <c>null</c> if it draws nothing.</param>
-        /// <param name="other">The other season's tile sheet.</param>
-        /// <param name="sourceX">The tile's X pixel position in the tile sheet.</param>
-        /// <param name="sourceY">The tile's Y pixel position in the tile sheet.</param>
-        /// <param name="current">The current season's tile sheet pixels (the same layout).</param>
+        /// <param name="other">The other season's tile sheet pixels, row by row (or the tile's own pixels without a decoration, see <see cref="FindGroundDecorations"/>).</param>
+        /// <param name="otherWidth">Their width.</param>
+        /// <param name="sourceX">The tile's X pixel position in them.</param>
+        /// <param name="sourceY">The tile's Y pixel position in them.</param>
+        /// <param name="current">The current season's pixels (the same layout).</param>
         /// <param name="orientation">How the tile is flipped or turned (see <see cref="TryGetOrientation"/>).</param>
-        private static Border GetBorder(Color[]? output, SheetData other, int sourceX, int sourceY, Color[] current, int orientation)
+        private static Border GetBorder(Color[]? output, Color[] other, int otherWidth, int sourceX, int sourceY, Color[] current, int orientation)
         {
             ulong drawn = 0;
             ulong changeable = 0;
@@ -3484,9 +3850,9 @@ namespace GradualSeasons
                 {
                     GetSidePixel(side, along, 0, out int column, out int row);
                     GetSpritePixel(orientation, column, row, out int spriteColumn, out int spriteRow);
-                    int index = (sourceY + spriteRow) * other.Width + sourceX + spriteColumn;
+                    int index = (sourceY + spriteRow) * otherWidth + sourceX + spriteColumn;
                     ulong bit = 1UL << (side * TileSize + along);
-                    if (Difference(other.Pixels[index], current[index]) > LineColourDifference)
+                    if (Difference(other[index], current[index]) > LineColourDifference)
                         changeable |= bit;
                     if (output != null && Difference(Over(output[row * TileSize + column], current[index]), current[index]) > LineColourDifference)
                         drawn |= bit;
@@ -3507,7 +3873,17 @@ namespace GradualSeasons
         /// <param name="edges">The tile's sides as made (see <see cref="GetBorder"/>); receives the sides held back.</param>
         /// <param name="canMend">Whether this tile can hold its change back (not water, paving or a small object, which change in their own way on purpose); either way, next tiles that have to hold back from it are queued.</param>
         /// <returns>The pixels to hold back (row by row), or <c>null</c> for none. A next tile made earlier that has to hold back its own change along the line is queued in <see cref="ScreenState.StaleNeighbours"/> to make again.</returns>
-        /// <remarks>Each side is compared with what shows just across it: the topmost layer there whose tile covers each pixel, by what each tile's own overlay draws, so this doesn't need to know why a tile doesn't change. Pixels of this tile hidden under a layer drawn over it don't count.</remarks>
+        /// <remarks>
+        /// Each side is compared with what shows just across it: the topmost layer there whose tile covers each pixel, by what each tile's own overlay draws, so this doesn't need to know why a tile doesn't change. Pixels of this tile hidden under a layer drawn over it don't count.
+        /// This is the safety net: it only softens a seam, so each cause found so far is also fixed where it starts, and listed here so a new report can be checked against them:
+        /// <list type="bullet">
+        ///   <item>Another mod's art for this season only, kept until the season changes, next to art that changes (Willy's roof with a snowy roof mod; see <see cref="KeptPixels"/>).</item>
+        ///   <item>Snow's pale blue edge stopping at a tile edge instead of following the patch into the next tile (a cliff top in the Cindersap Forest; see <see cref="GetRimAcross"/>).</item>
+        ///   <item>Paving that fades evenly next to ground that follows the patches (bridge ends, stepping stones, a town square's last row of cobbles; see <see cref="VotePavingColours"/>).</item>
+        ///   <item>A decoration drawn on the ground in one season only, cut by a patch edge on a tile line: the mender could only wobble the edge of the strip left behind (a towel on the beach on Fall 1). It now comes and goes whole on day 1 (see <see cref="FindGroundDecorations"/>).</item>
+        ///   <item>Another mod's art for this season only spreading from a redrawn building to unrelated art next to it in the tile sheet, which then stays whole until the season changes: a ring of snow around SVE's town fountain square with Vibrant Pastoral, whose winter-only Harvey's clinic sits over the square's edge tiles in the tile sheet; the mender could only wobble its edge. It now only spreads where the drawing carries on across the tile edge, or to art the mod doesn't paint for every season (see <see cref="KeptPixels"/>).</item>
+        /// </list>
+        /// </remarks>
         private bool[]? FindSeams(ScreenState state, GameLocation location, Layer layer, int layerIndex, int x, int y, ref Border edges, bool canMend)
         {
             List<(Layer Layer, int Index, WorldDrawStep Group)> order = this.GetDrawOrder(state, location);
@@ -3889,11 +4265,7 @@ namespace GradualSeasons
                 bool[]? keep = null;
                 if (other != null)
                 {
-                    KeptPixels? kept = this.GetKeptPixels(sheet.ImageSource, current, otherPath, other);
-                    float keptShare = kept?.GetTileShare(bounds.X, bounds.Y, current.Pixels) ?? 0f;
-                    if (keptShare > 0f && tile is AnimatedTile && other.Width == current.Width && other.Height == current.Height
-                        && kept!.IsIceOverWater(bounds.X, bounds.Y, current.Pixels, other.Pixels))
-                        keptShare = 0f; // (another mod's ice on the water melts with the season, as in BuildCell)
+                    float keptShare = this.GetKeptShare(sheet, tile, bounds, current, otherPath, other, out KeptPixels? kept);
                     if (keptShare >= MostlyKeptShare)
                         other = null;
                     else if (keptShare > 0f)
@@ -3901,6 +4273,11 @@ namespace GradualSeasons
                 }
                 bool sameLayout = other != null && other.Width == current.Width && other.Height == current.Height;
                 bool paving = sameLayout && IndexOf(location.backgroundLayers, lower) >= 0 && pavingHere;
+
+                // (a decoration on the ground in one season only stays whole, as in BuildCell)
+                GroundDecoration? decoration = sameLayout && keep is null && IndexOf(location.backgroundLayers, lower) >= 0
+                    ? this.GetGroundDecoration(location, target.OverlaySeason, tile, x, y)
+                    : null;
                 bool melting = sameLayout && TakesAwaySnow(other!.Pixels, other.Width, bounds.X, bounds.Y, current.Pixels, keep);
 
                 for (int row = 0; row < TileSize; row++)
@@ -3919,7 +4296,7 @@ namespace GradualSeasons
                         }
 
                         int index = (bounds.Y + spriteRow) * other.Width + bounds.X + spriteColumn;
-                        Color next = other.Pixels[index];
+                        Color next = decoration != null ? decoration.GetOther(spriteRow * TileSize + spriteColumn, now, other.Pixels[index]) : other.Pixels[index];
                         if ((keep != null && index < keep.Length && keep[index]) || (sameLayout && LooksSame(next, now)))
                             below[i] = drawn;
                         else if (paving && FadesWithPaving(next, now, pavingColours))
@@ -4287,6 +4664,24 @@ namespace GradualSeasons
 
             this.Kept[key] = kept;
             return kept;
+        }
+
+        /// <summary>Get the share of a map tile that is another mod's art for this season only, which stays as it is until the season changes (see <see cref="GetKeptPixels"/>).</summary>
+        /// <param name="sheet">The tile's tile sheet.</param>
+        /// <param name="tile">The map tile.</param>
+        /// <param name="bounds">The tile's area in the tile sheet.</param>
+        /// <param name="current">This season's tile sheet, if it could be read.</param>
+        /// <param name="otherPath">The other season's asset name.</param>
+        /// <param name="other">The other season's tile sheet.</param>
+        /// <param name="kept">Receives the tile sheet's kept pixels, if any.</param>
+        /// <remarks>Another mod's ice on the water's own moving tiles (like a frozen fountain) isn't kept but melts with the season, so the thaw never leaves square blocks of ice on the water (its tile can be kept along with other art next to it in the tile sheet, like a town retexture's buildings).</remarks>
+        private float GetKeptShare(TileSheet sheet, Tile tile, xTile.Dimensions.Rectangle bounds, SheetData? current, string otherPath, SheetData other, out KeptPixels? kept)
+        {
+            kept = this.GetKeptPixels(sheet.ImageSource, current, otherPath, other); // (only if both sheets are the same size)
+            if (kept is null || current is null)
+                return 0f;
+            float share = kept.GetTileShare(bounds.X, bounds.Y, current.Pixels);
+            return share > 0f && tile is AnimatedTile && kept.IsIceOverWater(bounds.X, bounds.Y, current.Pixels, other.Pixels) ? 0f : share;
         }
 
         /// <summary>Get a tile sheet's pixels together with the game's own version of it.</summary>
@@ -4948,6 +5343,12 @@ namespace GradualSeasons
             /// <summary>A reusable pixel buffer for what the layers under a tile look like before they change (see <see cref="ComposeLayersBelow"/>).</summary>
             public readonly Color[] BelowNowPixels = new Color[TileSize * TileSize];
 
+            /// <summary>A reusable pixel buffer for a ground tile with a decoration in one season only, this season (see <see cref="GroundDecoration"/>).</summary>
+            public readonly Color[] DecorationNow = new Color[TileSize * TileSize];
+
+            /// <summary>A reusable pixel buffer for that tile in the other season without the decoration.</summary>
+            public readonly Color[] DecorationOther = new Color[TileSize * TileSize];
+
             /// <summary>A reusable set for the colours of the ground near a tile this season (see <see cref="GetGroundColours"/>).</summary>
             public readonly HashSet<Color> GroundNow = new();
 
@@ -5239,6 +5640,56 @@ namespace GradualSeasons
         /// <param name="Height">The ground layer's height in tiles.</param>
         /// <param name="Pairs">The colour changes (see <see cref="PackPair"/>), or <c>null</c> if the map has no paved areas.</param>
         private sealed record PavingColours(int DateKey, Season OverlaySeason, int Width, int Height, HashSet<ulong>? Pairs);
+
+        /// <summary>The ground tiles of a map with a decoration drawn in one season only (see <see cref="GetGroundDecorations"/>), for the day and season they were found for.</summary>
+        /// <param name="DateKey">The day they were found for (see <see cref="SheetsDateKey"/>).</param>
+        /// <param name="OverlaySeason">The season shown on top of the map.</param>
+        /// <param name="Width">The ground layer's width in tiles (to notice a map edit that resizes it).</param>
+        /// <param name="Height">The ground layer's height in tiles.</param>
+        /// <param name="Tiles">The tiles by tile sheet and index, or <c>null</c> if there are none.</param>
+        private sealed record GroundDecorations(int DateKey, Season OverlaySeason, int Width, int Height, Dictionary<(TileSheet Sheet, int Index), GroundDecoration>? Tiles);
+
+        /// <summary>Where a ground tile has a decoration drawn in one season only (see <see cref="FindGroundDecorations"/>), and what the tile shows there in the other season without it. The tile's own pixels are read from the tile sheets each time, so another mod's edit to them later in the day still shows.</summary>
+        /// <param name="Side">For each pixel (16x16, row by row, the way it is in the tile sheet): 0 if it's not part of the decoration, 1 if it shows this season's pixel (a decoration this season stays), or 2 if it shows <paramref name="Replacement"/> (where the other season has a decoration, the ground it has there).</param>
+        /// <param name="Replacement">The pixels shown where <paramref name="Side"/> is 2 (the same layout).</param>
+        private sealed record GroundDecoration(byte[] Side, Color[] Replacement)
+        {
+            /// <summary>Get a pixel of the tile in the other season without the decoration.</summary>
+            /// <param name="index">The pixel's index in the tile (row by row, the way it is in the tile sheet).</param>
+            /// <param name="now">The pixel this season.</param>
+            /// <param name="other">The pixel in the other season.</param>
+            public Color GetOther(int index, Color now, Color other)
+            {
+                return this.Side[index] switch
+                {
+                    1 => now,
+                    2 => this.Replacement[index],
+                    _ => other
+                };
+            }
+
+            /// <summary>Copy the tile this season, and in the other season without the decoration, from the tile sheets.</summary>
+            /// <param name="current">This season's tile sheet pixels.</param>
+            /// <param name="other">The other season's tile sheet pixels (the same layout).</param>
+            /// <param name="width">The tile sheets' width.</param>
+            /// <param name="left">The tile's left pixel in them.</param>
+            /// <param name="top">The tile's top pixel in them.</param>
+            /// <param name="now">Receives the tile this season (16x16, row by row).</param>
+            /// <param name="without">Receives the tile in the other season without the decoration.</param>
+            public void Fill(Color[] current, Color[] other, int width, int left, int top, Color[] now, Color[] without)
+            {
+                for (int row = 0; row < TileSize; row++)
+                {
+                    for (int column = 0; column < TileSize; column++)
+                    {
+                        int index = row * TileSize + column;
+                        int sheetIndex = (top + row) * width + left + column;
+                        now[index] = current[sheetIndex];
+                        without[index] = this.GetOther(index, current[sheetIndex], other[sheetIndex]);
+                    }
+                }
+            }
+        }
 
         /// <summary>Find the ground tiles that are paths: they get snow a little later than the ground around them (people keep paths clear), and those in a paved area also fade their colour change evenly (see <see cref="FadePavingShift"/>).</summary>
         /// <param name="back">The map's ground layer.</param>

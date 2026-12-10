@@ -769,6 +769,26 @@ namespace GSDump
                 else
                     text.AppendLine("paving unavailable (Gradual Seasons not found)");
 
+                // the other layers (a moving tile is marked with *)
+                foreach (var layer in map.Layers)
+                {
+                    if (ReferenceEquals(layer, back))
+                        continue;
+                    text.AppendLine($"layer {layer.Id.Replace(' ', '_')} {layer.LayerWidth}x{layer.LayerHeight}");
+                    for (int y = 0; y < layer.LayerHeight; y++)
+                    {
+                        var row = new System.Text.StringBuilder();
+                        for (int x = 0; x < layer.LayerWidth; x++)
+                        {
+                            if (x > 0) row.Append(' ');
+                            var tile = layer.Tiles[x, y];
+                            if (tile is null) { row.Append('.'); continue; }
+                            row.Append($"{map.TileSheets.IndexOf(tile.TileSheet)}:{tile.TileIndex}{(tile is xTile.Tiles.AnimatedTile ? "*" : "")}");
+                        }
+                        text.AppendLine(row.ToString());
+                    }
+                }
+
                 string folder = Path.Combine(this.Plan.DumpFolder, "maps");
                 Directory.CreateDirectory(folder);
                 string file = Path.Combine(folder, name + "_map.txt");

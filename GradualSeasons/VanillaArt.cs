@@ -258,6 +258,12 @@ namespace GradualSeasons
         /// <summary>The fewest visible pixels a map tile next to a tile redrawn for this season needs for its own score to count when it's checked to join it (see <see cref="Find"/>). Its neighbour shows it's part of the same redrawn art, so a small piece is enough, like the tip of a redrawn roof.</summary>
         internal const int MinSpreadPixels = 8;
 
+        /// <summary>How many times as much the colours may jump across a tile's edge as between the pixels next to it on either side (on average) for its drawing to count as carrying on across it (see <see cref="IsDrawnAcross"/>). In tests, edges inside one drawing scored about 0.5-1.6, and edges between unrelated art packed side by side in a tile sheet about 4-10.</summary>
+        internal const float EdgeJumpRatio = 2f;
+
+        /// <summary>How much more the colours may jump across a tile's edge than <see cref="EdgeJumpRatio"/> allows, so an edge through flat colour (like snow) counts as carrying on despite small changes.</summary>
+        internal const int EdgeColourTolerance = 16;
+
         /// <summary>The share of a tile's kept pixels that must be snow or ice over what's water in the other season for the tile to count as ice on the water (see <see cref="IsIceOverWater"/>).</summary>
         internal const float IceOverWaterShare = 0.75f;
 
@@ -441,7 +447,8 @@ namespace GradualSeasons
                 return null;
 
             // from the tiles redrawn beyond their snow, spread to the tiles around them that this season's art redrew too but that
-            // couldn't be judged on their own, like the edge of a redrawn roof that's nearly all snow in the other season's art
+            // couldn't be judged on their own, like the edge of a redrawn roof that's nearly all snow in the other season's art (but
+            // not to unrelated art that only sits next to it in the tile sheet and that the mod draws for every season)
             if (scratch != null)
             {
                 System.Collections.Generic.Queue<int> spread = new();
@@ -464,7 +471,8 @@ namespace GradualSeasons
                         int neighbour = ny * blockColumns + nx;
                         int left = nx * TileSize;
                         int top = ny * TileSize;
-                        if (redrawnBlock[neighbour] || top + TileSize > rows || left + TileSize > columns || !ContainsTile(current, left, top) || !IsRedrawnBeyondSnow(current, left, top, scratch, MinSpreadPixels))
+                        if (redrawnBlock[neighbour] || top + TileSize > rows || left + TileSize > columns || !ContainsTile(current, left, top) || !IsRedrawnBeyondSnow(current, left, top, scratch, MinSpreadPixels)
+                            || (!IsDrawnAcross(current, blockX * TileSize, blockY * TileSize, left, top) && IsRedrawnInEverySeason(other, rest, left, top, scratch)))
                             continue;
 
                         KeepWholeTile(keep, current, other, left, top, top + TileSize, left + TileSize, out keptInBlock[neighbour], out snowInBlock[neighbour]);
@@ -840,6 +848,109 @@ namespace GradualSeasons
                 gameDifference = 0f; // the game draws (nearly) nothing else here
             float difference = GetDrawingDifference(current.Pixels, current.Width, other.Pixels, other.Width, left, top, scratch, out int visible);
             return visible >= MinVisiblePixels && difference >= gameDifference + OtherDrawingMargin;
+        }
+
+        /// <summary>Get whether a tile's drawing carries on across its edge into the tile next to it in the tile sheet, so the two are parts of one piece of art (like the snowy edge of a redrawn roof) rather than unrelated art packed side by side.</summary>
+        /// <param name="art">This season's version.</param>
+        /// <param name="fromLeft">The first tile's left pixel.</param>
+        /// <param name="fromTop">The first tile's top pixel.</param>
+        /// <param name="toLeft">The left pixel of the tile beside it.</param>
+        /// <param name="toTop">The top pixel of the tile beside it.</param>
+        /// <remarks>
+        /// Along with <see cref="IsRedrawnInEverySeason"/>, this keeps a redrawn building from spreading to art that only sits next
+        /// to it in the tile sheet (see <see cref="Find"/>). Where a building's wall meets the snowy ground drawn under it in the
+        /// tile sheet, the colours jump about 4-10 times as much as between the pixels next to the edge on either side, while
+        /// across an edge inside one drawing they change about as much as within it (even in a speckled snowy tree crown, where
+        /// neighbouring pixels differ a lot). An edge the art draws itself (like a roof's eaves over the wall) jumps too, which is
+        /// why this alone doesn't stop the spread; but it's also where keeping one tile and not the next doesn't show as a seam.
+        /// </remarks>
+        private static bool IsDrawnAcross(SeasonArt art, int fromLeft, int fromTop, int toLeft, int toTop)
+        {
+            int stepX = Math.Sign(toLeft - fromLeft);
+            int stepY = Math.Sign(toTop - fromTop);
+            int across = 0;
+            int acrossCount = 0;
+            int within = 0;
+            int withinCount = 0;
+            for (int i = 0; i < TileSize; i++)
+            {
+                // the first tile's pixel on the edge and the one inside it, and the pixel touching it in the tile beside it and
+                // the one inside that
+                int x = stepX > 0 ? fromLeft + TileSize - 1 : stepX < 0 ? fromLeft : fromLeft + i;
+                int y = stepY > 0 ? fromTop + TileSize - 1 : stepY < 0 ? fromTop : fromTop + i;
+                if (!TryGetVisible(art, x, y, out Color edge) || !TryGetVisible(art, x + stepX, y + stepY, out Color next))
+                    continue;
+                across += GetColourJump(edge, next);
+                acrossCount++;
+                if (TryGetVisible(art, x - stepX, y - stepY, out Color inside))
+                {
+                    within += GetColourJump(edge, inside);
+                    withinCount++;
+                }
+                if (TryGetVisible(art, x + 2 * stepX, y + 2 * stepY, out Color nextInside))
+                {
+                    within += GetColourJump(next, nextInside);
+                    withinCount++;
+                }
+            }
+            if (acrossCount == 0)
+                return false;
+            float averageWithin = withinCount > 0 ? within / (float)withinCount : 0f;
+            return across / (float)acrossCount <= averageWithin * EdgeJumpRatio + EdgeColourTolerance;
+        }
+
+        /// <summary>Get whether every other season's art redrew a 16x16 tile too (each that has enough to show there; see <see cref="GetRedrawnShare"/>), so it's a mod's own art for every season, like a recolour painted by hand, rather than part of a drawing for this season only.</summary>
+        /// <param name="other">The other season's version.</param>
+        /// <param name="rest">The remaining seasons' versions.</param>
+        /// <param name="left">The tile's left pixel.</param>
+        /// <param name="top">The tile's top pixel.</param>
+        /// <param name="scratch">Reusable buffers.</param>
+        /// <remarks>
+        /// With Vibrant Pastoral, the town square's snowy edge tiles sit under its winter-only Harvey's clinic in the tile sheet.
+        /// They look redrawn this season like the edge of a redrawn roof does (a recolour painted by hand gives every season its
+        /// own shading, more of it showing the more of a tile is snow), so they were kept with the clinic, and SVE's fountain
+        /// square kept a tile-shaped ring of snow until spring. But the recolour paints them in every season, so they change with
+        /// the season like the rest of its art, while the clinic's own tiles are the game's art in the other seasons. A tile that
+        /// shows (nearly) nothing in every other season can't be told this way, so it can still join.
+        /// </remarks>
+        private static bool IsRedrawnInEverySeason(SeasonArt other, System.Collections.Generic.IReadOnlyList<SeasonArt> rest, int left, int top, TileScratch scratch)
+        {
+            bool seen = false;
+            for (int i = -1; i < rest.Count; i++)
+            {
+                SeasonArt season = i < 0 ? other : rest[i];
+                if (!ContainsTile(season, left, top))
+                    continue;
+                float share = GetRedrawnShare(season, left, top, scratch, out int visible);
+                if (visible < MinVisiblePixels)
+                    continue;
+                if (share < UntouchedShare)
+                    return false;
+                seen = true;
+            }
+            return seen;
+        }
+
+        /// <summary>Get a pixel of an image if it lies inside it and isn't fully transparent.</summary>
+        /// <param name="art">The image.</param>
+        /// <param name="x">The pixel's X position.</param>
+        /// <param name="y">The pixel's Y position.</param>
+        /// <param name="color">The pixel's colour, if found.</param>
+        private static bool TryGetVisible(SeasonArt art, int x, int y, out Color color)
+        {
+            color = default;
+            if (x < 0 || y < 0 || x >= art.Width || y >= art.Height)
+                return false;
+            color = art.Pixels[y * art.Width + x];
+            return color.A > 0;
+        }
+
+        /// <summary>Get how much two colours differ: the most any of their red, green and blue differ.</summary>
+        /// <param name="first">The first colour.</param>
+        /// <param name="second">The second colour.</param>
+        private static int GetColourJump(Color first, Color second)
+        {
+            return Math.Max(Math.Abs(first.R - second.R), Math.Max(Math.Abs(first.G - second.G), Math.Abs(first.B - second.B)));
         }
 
         /// <summary>Keep a whole tile-sized area, counting what this season's art changed there that looks different in the other season (for the snow check in <see cref="Find"/>).</summary>

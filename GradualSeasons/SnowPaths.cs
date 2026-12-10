@@ -429,16 +429,25 @@ namespace GradualSeasons
         /// <summary>Get a location's paths.</summary>
         /// <param name="location">The location.</param>
         /// <param name="create">Whether to start an empty map if it has none yet.</param>
+        /// <remarks>Paths worn on a map of another size are forgotten: a mod changed the map since (like Stardew Valley Expanded added to a save), so they'd lie across its new layout, and its new part could never get paths.</remarks>
         private PathMap? GetMap(GameLocation location, bool create)
         {
             string name = location.NameOrUniqueName ?? string.Empty;
-            if (this.Maps.TryGetValue(name, out PathMap? map))
-                return map;
-            if (!create || location.Map?.Layers is not { Count: > 0 } layers)
+            if (location.Map?.Layers is not { Count: > 0 } layers)
                 return null;
-
             int width = (layers[0].LayerWidth * 16 + CellSize - 1) / CellSize;
             int height = (layers[0].LayerHeight * 16 + CellSize - 1) / CellSize;
+
+            if (this.Maps.TryGetValue(name, out PathMap? map))
+            {
+                if (map.Width == width && map.Height == height)
+                    return map;
+                map.Dispose();
+                this.Maps.Remove(name);
+            }
+            if (!create)
+                return null;
+
             map = new PathMap(name, width, height);
             this.Maps[name] = map;
             return map;

@@ -15,6 +15,111 @@ internal static class Program
 
     private static int Main(string[] args)
     {
+        if (args.Length >= 5 && args[0] == "deco")
+        {
+            // deco <map dump folder> <map> <current season> <other season>: the ground tiles with a decoration drawn in one season only
+            // (the folder has <map>.txt from the test dump's MapText and raw/<season>_<sheet>.raw tile sheet dumps)
+            string folder = args[1];
+            string[] lines = System.IO.File.ReadAllText(System.IO.Path.Combine(folder, args[2] + ".txt")).Split('\n');
+            var sheets = new List<string>();
+            var uses = new Dictionary<(int Sheet, int Index), int>();
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].TrimEnd('\r');
+                if (line.StartsWith("sheet\t"))
+                {
+                    string image = line.Split('\t')[2];
+                    sheets.Add(image.Substring(image.LastIndexOfAny(new[] { '\\', '/' }) + 1));
+                }
+                else if (line.StartsWith("layer "))
+                {
+                    string[] parts = line.Split(' ');
+                    int height = int.Parse(parts[2].Split('x')[1]);
+                    if (parts[1].StartsWith("Back"))
+                    {
+                        for (int row = 1; row <= height; row++)
+                        {
+                            foreach (string token in lines[i + row].TrimEnd('\r').Split(' '))
+                            {
+                                string tile = token.Split('|')[0];
+                                if (!tile.Contains(':') || tile.Contains('*'))
+                                    continue;
+                                string[] at = tile.Split(':');
+                                var key = (int.Parse(at[0]), int.Parse(at[1]));
+                                uses[key] = uses.GetValueOrDefault(key) + 1;
+                            }
+                        }
+                    }
+                    i += height;
+                }
+            }
+            var raws = new Dictionary<string, (Microsoft.Xna.Framework.Color[] P, int W, int H)?>();
+            (Microsoft.Xna.Framework.Color[] P, int W, int H)? Raw(string sheet, string season)
+            {
+                if (!sheet.StartsWith("spring_"))
+                    return null;
+                string file = System.IO.Path.Combine(folder, "raw", season + "_" + sheet.Substring(7) + ".raw");
+                if (!raws.TryGetValue(file, out var raw))
+                {
+                    if (System.IO.File.Exists(file))
+                    {
+                        byte[] bytes = System.IO.File.ReadAllBytes(file);
+                        int w = BitConverter.ToInt32(bytes, 0), h = BitConverter.ToInt32(bytes, 4);
+                        var p = new Microsoft.Xna.Framework.Color[w * h];
+                        for (int i = 0; i < p.Length; i++)
+                            p[i] = new Microsoft.Xna.Framework.Color(bytes[8 + i * 4], bytes[9 + i * 4], bytes[10 + i * 4], bytes[11 + i * 4]);
+                        raw = (p, w, h);
+                    }
+                    raws[file] = raw;
+                }
+                return raw;
+            }
+            var keys = new List<(int Sheet, int Index)>();
+            var tiles = new List<(Microsoft.Xna.Framework.Color[] Now, Microsoft.Xna.Framework.Color[] Other, int Uses)>();
+            foreach (var use in uses)
+            {
+                var now = Raw(sheets[use.Key.Sheet], args[3]);
+                var other = Raw(sheets[use.Key.Sheet], args[4]);
+                if (now is null || other is null || now.Value.W != other.Value.W)
+                    continue;
+                int cols = now.Value.W / 16, x0 = use.Key.Index % cols * 16, y0 = use.Key.Index / cols * 16;
+                var a = new Microsoft.Xna.Framework.Color[256];
+                var b = new Microsoft.Xna.Framework.Color[256];
+                for (int row = 0; row < 16; row++)
+                {
+                    Array.Copy(now.Value.P, (y0 + row) * now.Value.W + x0, a, row * 16, 16);
+                    Array.Copy(other.Value.P, (y0 + row) * other.Value.W + x0, b, row * 16, 16);
+                }
+                keys.Add(use.Key);
+                tiles.Add((a, b, use.Value));
+            }
+            var first = System.Diagnostics.Stopwatch.StartNew();
+            SeasonTileLayer.FindGroundDecorations(tiles); // (warm up the code)
+            Console.WriteLine($"first call {first.Elapsed.TotalMilliseconds:0.00} ms");
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            var found = SeasonTileLayer.FindGroundDecorations(tiles);
+            double ms = timer.Elapsed.TotalMilliseconds;
+            var flagged = new List<string>();
+            for (int i = 0; i < found.Length; i++)
+            {
+                if (found[i] is null)
+                    continue;
+                int changed = 0, kept = 0;
+                for (int p = 0; p < 256; p++)
+                {
+                    if (found[i]![p] != tiles[i].Other[p])
+                    {
+                        changed++;
+                        kept += found[i]![p] == tiles[i].Now[p] ? 1 : 0;
+                    }
+                }
+                flagged.Add($"  {sheets[keys[i].Sheet]}:{keys[i].Index} used {tiles[i].Uses}x, {changed} px ({kept} kept as this season)");
+            }
+            Console.WriteLine($"{args[2]} {args[3]}->{args[4]}: {tiles.Count} ground tiles, {flagged.Count} with a decoration, in {ms:0.00} ms");
+            foreach (string line in flagged)
+                Console.WriteLine(line);
+            return 0;
+        }
         if (args.Length >= 5 && args[0] == "roof")
         {
             // roof <building.raw> <mask.raw> <out.bin> <borrowed 0/1>: which pixels get roof snow
@@ -37,6 +142,51 @@ internal static class Program
             Console.WriteLine($"roof {n} mismatched {bad}");
             return 0;
         }
+        if (args.Length >= 4 && args[0] == "keptwhy")
+        {
+            // keptwhy <dump folder> <vanilla folder> <sheet> <tile index>...: the kept-pixel scores of map tiles (winter now, spring next)
+            static (Microsoft.Xna.Framework.Color[] P, int W, int H) LoadRaw(string file)
+            {
+                byte[] raw = System.IO.File.ReadAllBytes(file);
+                int w = BitConverter.ToInt32(raw, 0), h = BitConverter.ToInt32(raw, 4);
+                var p = new Microsoft.Xna.Framework.Color[w * h];
+                for (int i = 0; i < p.Length; i++)
+                    p[i] = new Microsoft.Xna.Framework.Color(raw[8 + i * 4], raw[9 + i * 4], raw[10 + i * 4], raw[11 + i * 4]);
+                return (p, w, h);
+            }
+            var arts = new Dictionary<string, SeasonArt>();
+            foreach (string season in new[] { "winter", "spring", "summer", "fall" })
+            {
+                var m = LoadRaw(System.IO.Path.Combine(args[1], $"{season}_{args[3]}.raw"));
+                var v = LoadRaw(System.IO.Path.Combine(args[2], $"{season}_{args[3]}.raw"));
+                arts[season] = new SeasonArt(m.P, m.W, m.H, v.P, v.W, v.H);
+            }
+            var scratch = new KeptPixels.TileScratch();
+            int columns = arts["winter"].Width / 16;
+            for (int i = 4; i < args.Length; i++)
+            {
+                int index = int.Parse(args[i]);
+                int left = index % columns * 16, top = index / columns * 16;
+                var line = new System.Text.StringBuilder($"{index}: redrawn");
+                foreach (var pair in arts)
+                {
+                    float share = KeptPixels.GetRedrawnShare(pair.Value, left, top, scratch, out int visible);
+                    float beyondSnow = KeptPixels.GetStructureShare(pair.Value.Pixels, pair.Value.Width, pair.Value.Vanilla, pair.Value.VanillaWidth, left, top, skipSnow: true, scratch, out int visibleNoSnow);
+                    line.Append($" {pair.Key} {share:0.00} ({visible} px, beyond snow {beyondSnow:0.00} of {visibleNoSnow})");
+                }
+                Console.WriteLine(line);
+
+                // the "redrawn unlike the other season" test: how differently winter and spring draw the tile (leaving out snow), the mod's vs the game's
+                SeasonArt w = arts["winter"], s = arts["spring"];
+                float modOne = KeptPixels.GetStructureShare(w.Pixels, w.Width, s.Pixels, s.Width, left, top, skipSnow: true, scratch, out int modVisible);
+                float modTwo = KeptPixels.GetStructureShare(s.Pixels, s.Width, w.Pixels, w.Width, left, top, skipSnow: true, scratch, out _);
+                float gameOne = KeptPixels.GetStructureShare(w.Vanilla, w.VanillaWidth, s.Vanilla, s.VanillaWidth, left, top, skipSnow: true, scratch, out int gameVisible);
+                float gameTwo = KeptPixels.GetStructureShare(s.Vanilla, s.VanillaWidth, w.Vanilla, w.VanillaWidth, left, top, skipSnow: true, scratch, out _);
+                Console.WriteLine($"   winter vs spring, leaving out snow: mod {Math.Max(modOne, modTwo):0.00} ({modOne:0.00}/{modTwo:0.00}, {modVisible} px), game {Math.Max(gameOne, gameTwo):0.00} ({gameOne:0.00}/{gameTwo:0.00}, {gameVisible} px)");
+            }
+            return 0;
+        }
+
         if (args.Length >= 6 && args[0] == "kept")
         {
             // kept <current> <current vanilla> <other> <other vanilla> <out> [<rest> <rest vanilla>]...
@@ -157,7 +307,7 @@ internal static class Program
             return 0;
         }
         // field <location> <x0 px> <y0 px> <w px> <h px> <share>: the raw patch pattern as characters ('#' at or above the cut for the share)
-        if (args.Length >= 7 && args[0] == "field")
+        if (args.Length >= 6 && args[0] == "field")
         {
             uint seed = GroundLayer.StableHash(args[1]);
             int fx0 = int.Parse(args[2]), fy0 = int.Parse(args[3]), fw = int.Parse(args[4]), fh = int.Parse(args[5]);
@@ -971,6 +1121,50 @@ internal static class Program
                     tbWinter[y * TW + x] = gSnow;
             KeptPixels? thaw = KeptPixels.Find(T(tbWinter, gWinter), T(gBuilding, gBuilding), gRest, mapTiles: true);
             Check($"redrawn: a retexture's own snowy winter building keeps its look through the thaw (kept {thaw?.Count} of {3 * 256})", thaw != null && thaw.Count == 3 * 256);
+
+            // a building wall redrawn for winter only (tile 0,0), with the snowy edge of its roof beside it (tile 1,0) and a snowy
+            // town square tile under it in the tile sheet (tile 0,1); a recolour paints the roof edge's trim and the square's
+            // cobbles by hand in every season, so neither can be judged on its own: the roof edge, whose drawing carries on from the
+            // wall, is kept with it, but the square isn't (with Vibrant Pastoral, the square's edges sat under Harvey's clinic and
+            // SVE's fountain square kept a tile-shaped ring of snow until spring)
+            {
+                const int SW = 32;
+                const int SH = 32;
+                static SeasonArt Q(Microsoft.Xna.Framework.Color[] pixels, Microsoft.Xna.Framework.Color[] vanilla) => new(pixels, SW, SH, vanilla, SW, SH);
+                static void Paint(Microsoft.Xna.Framework.Color[] pixels, int x0, int y0, int x1, int y1)
+                {
+                    Microsoft.Xna.Framework.Color[] palette = { Rgb(120, 70, 40), Rgb(90, 50, 30), Rgb(160, 120, 80), Rgb(60, 40, 20) };
+                    for (int y = y0; y < y1; y++)
+                        for (int x = x0; x < x1; x++)
+                            pixels[y * SW + x] = palette[(x * 3 + y * y) % 4]; // (one drawing across tile edges)
+                }
+                Microsoft.Xna.Framework.Color[] Sheet(Microsoft.Xna.Framework.Color ground, bool modded, bool wallRedrawn)
+                {
+                    var pixels = new Microsoft.Xna.Framework.Color[SW * SH]; // tile 1,1 is empty
+                    var wall = Stripes(SW, SH, Rgb(150, 100, 70), Rgb(120, 80, 60), Rgb(90, 60, 40)); // the game's wall, alike in every season
+                    for (int y = 0; y < 16; y++)
+                        for (int x = 0; x < SW; x++)
+                            pixels[y * SW + x] = x < 20 ? wall[y * SW + x] : ground;
+                    for (int y = 16; y < SH; y++)
+                        for (int x = 0; x < 16; x++)
+                            pixels[y * SW + x] = y < 28 ? ground : wall[y * SW + x];
+                    if (wallRedrawn)
+                        Paint(pixels, 0, 0, 16, 16);
+                    if (modded)
+                    {
+                        Paint(pixels, 16, 0, 20, 16); // the roof edge's trim
+                        Paint(pixels, 0, 28, 16, 32); // the square's cobbles
+                    }
+                    return pixels;
+                }
+                var squareSnow = Rgb(245, 248, 255);
+                var squareGrass = Rgb(80, 160, 60);
+                SeasonArt[] squareRest = { Q(Sheet(squareGrass, true, false), Sheet(squareGrass, false, false)), Q(Sheet(squareGrass, true, false), Sheet(squareGrass, false, false)) };
+                var squareWinter = Sheet(squareSnow, true, true);
+                KeptPixels? square = KeptPixels.Find(Q(squareWinter, Sheet(squareSnow, false, false)), Q(Sheet(squareGrass, true, false), Sheet(squareGrass, false, false)), squareRest, mapTiles: true);
+                Check($"redrawn: a redrawn building's kept look carries on into the tiles its drawing carries on into, not into unrelated art under it in the tile sheet (wall {square?.GetTileShare(0, 0, squareWinter):0.00}, roof edge {square?.GetTileShare(16, 0, squareWinter):0.00}, square {square?.GetTileShare(0, 16, squareWinter):0.00})",
+                    square != null && square.GetTileShare(0, 0, squareWinter) == 1f && square.GetTileShare(16, 0, squareWinter) == 1f && square.GetTileShare(0, 16, squareWinter) == 0f);
+            }
         }
         // 5b2e. a new game starts in spring with no winter before it: no winter lingering in the first spring
         {
@@ -1204,6 +1398,54 @@ internal static class Program
             var voted = SeasonTileLayer.VotePavingColours(new[] { stoneTile, earthTile, mixedTile, pebbleTile });
             Check($"paving: the colour changes seen more on paved tiles belong to the paving, the earth around it and stepping stones don't ({voted.Count} found)",
                 voted.Count == 1 && voted.Contains(SeasonTileLayer.PackPair(stoneSummer, stoneFall)));
+        }
+
+        // 5b3b. a decoration drawn on the ground in one season only (a towel on the beach in summer) comes and goes whole on day 1
+        {
+            static Microsoft.Xna.Framework.Color[] FillTile(Microsoft.Xna.Framework.Color c)
+            {
+                var a = new Microsoft.Xna.Framework.Color[16 * 16];
+                Array.Fill(a, c);
+                return a;
+            }
+            Microsoft.Xna.Framework.Color sandSummer = new(240, 200, 110, 255);
+            Microsoft.Xna.Framework.Color sandFall = new(230, 180, 140, 255);
+            Microsoft.Xna.Framework.Color towelBlue = new(90, 190, 230, 255);
+            Microsoft.Xna.Framework.Color grassSummer = new(120, 180, 40, 255);
+            Microsoft.Xna.Framework.Color tuftSummer = new(90, 150, 30, 255);
+            Microsoft.Xna.Framework.Color grassFall = new(200, 110, 50, 255);
+            Microsoft.Xna.Framework.Color tuftFall = new(170, 90, 40, 255);
+            Microsoft.Xna.Framework.Color ribbonRed = new(220, 40, 40, 255);
+
+            var sand = (FillTile(sandSummer), FillTile(sandFall), 100);
+            var towelNow = FillTile(sandSummer);
+            for (int y = 4; y < 12; y++)
+                for (int x = 4; x < 12; x++)
+                    towelNow[y * 16 + x] = towelBlue; // an 8x8 towel in the middle, in summer only
+            var towel = (towelNow, FillTile(sandFall), 2);
+            var tuftNow = FillTile(grassSummer);
+            var tuftNext = FillTile(grassFall);
+            for (int i = 0; i < 16; i++)
+            {
+                tuftNow[i * 16 + i] = tuftSummer; // grass tufts drawn differently each season, in the ground's own colours
+                tuftNext[i * 16 + (15 - i)] = tuftFall;
+            }
+            var tufts = (tuftNow, tuftNext, 60);
+            var grass = (FillTile(grassSummer), FillTile(grassFall), 200);
+            var ribbonNow = FillTile(sandSummer);
+            for (int x = 0; x < 16; x++)
+                ribbonNow[8 * 16 + x] = ribbonRed; // a thin line of an odd colour isn't a solid shape
+            var ribbon = (ribbonNow, FillTile(sandFall), 1);
+
+            var found = SeasonTileLayer.FindGroundDecorations(new[] { sand, towel, tufts, grass, ribbon });
+            bool towelStays = found[1] != null && found[1]![5 * 16 + 5] == towelBlue && found[1]![0] == sandFall;
+            Check($"decorations: a towel drawn on the sand in summer only stays whole in the other season's version, the sand around it still changes; grass tufts, plain ground and a thin line don't count (found {Array.FindAll(found, f => f != null).Length})",
+                towelStays && found[0] is null && found[2] is null && found[3] is null && found[4] is null);
+
+            // the other way round (fall's map, with summer's towel coming): the towel's pixels show the sand the other season has there
+            var back = SeasonTileLayer.FindGroundDecorations(new[] { (sand.Item2, sand.Item1, 100), (towel.Item2, towel.Item1, 2), (tufts.Item2, tufts.Item1, 60), (grass.Item2, grass.Item1, 200) });
+            Check("decorations: a towel the other season has shows as that season's sand until day 1",
+                back[1] != null && back[1]![5 * 16 + 5] == sandSummer && back[1]![0] == sandSummer && back[0] is null && back[2] is null);
         }
 
         // 5b4. snow on an upper layer that the other season doesn't have (like a drift beside a tree) melts in the ground's patches

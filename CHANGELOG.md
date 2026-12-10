@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.2.4
+
+- **Fixed:** With Vibrant Pastoral Recolor and Stardew Valley Expanded, the edges of SVE's fountain square in town
+  (and the other grass edges of the town's paving) no longer stay snowy in tile-shaped squares while the snow around
+  them melts in late winter, or turns up early in early winter (thanks rlathdy!). Vibrant Pastoral redraws Harvey's
+  clinic for winter only, and Gradual Seasons keeps a building redrawn like that as it is until the season changes, so
+  its two drawings never mix in patches. It also kept the snowy paving-edge tiles that sit right under the clinic in
+  the tile sheet, as if they were part of it. Now a redrawn building only takes along tiles that its drawing carries
+  on into, or that the mod doesn't paint for every season itself.
+- **Fixed:** On Fall 1, a thin strip of a summer beach towel no longer lingers on the sand north of the pier (thanks
+  3572!). The towels are drawn into the beach's summer ground, and the season patches cut them like any other art, so
+  the end of one stayed behind the next season. Decorations drawn on the ground in one season only, like the towels
+  (and the bunting in the Cindersap Forest), now come and go whole on day 1 with the map's own art, while the sand or
+  grass around them still changes gradually. Gradual Seasons finds them by itself on any map, including other mods'
+  maps and recolours: pixels that change in a way seldom seen elsewhere on that map's ground, to colours the ground
+  doesn't have, in a solid shape. Grass tufts and pebbles drawn differently each season still change in patches.
+- **Fixed:** If config.json can't be read (like after a typo while editing it), a copy is now kept as
+  config.json.broken. Gradual Seasons uses the default settings until the file is fixed, and saving the settings
+  later (from the settings menu, or by answering the first-spring question in a new game) used to write a new file
+  over it, so your own settings were lost.
+- **Fixed:** When a mod changes the size of a map in a save that already has paths worn into its snow (like adding
+  Stardew Valley Expanded, whose town is bigger), those paths now start over. They used to stay as they were, lying
+  across the new layout, and the new part of the map never got any paths while you kept walking the old ones.
+
 ## 1.2.3
 
 - **New:** `gs_find_lines` console command. Type it in the SMAPI console while snow is coming or going, and it looks
